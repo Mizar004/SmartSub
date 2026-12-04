@@ -1,3 +1,5 @@
+import { setImmediate } from 'node:timers';
+import { projectChanges } from './taskChanges';
 import { ipcMain } from '../automation/handlers';
 import fse from 'fs-extra';
 import { backgroundEvent } from '../automation/events';
@@ -78,6 +80,7 @@ function wrapTaskEvent(event: any) {
 
 interface QueueItem {
   runId?: string;
+  event: any;
   file: IFiles;
   formData: any;
   projectId: string;
@@ -101,22 +104,82 @@ interface ProjectRuntime {
 const DEFAULT_PROJECT_ID = 'default';
 const TRANSCRIPTION_POWER_SAVE_REASON = 'transcription';
 
-let processingQueue: QueueItem[] = [];
+const processingQueue = new Set<QueueItem>();
+const queuedByProject = new Map<string, Set<QueueItem>>();
 const projectRuntimes = new Map<string, ProjectRuntime>();
-let isProcessing = false;
+let dispatchScheduled = false;
+let dispatchSuspended = false;
 let maxConcurrentTasks = 3;
 let activeTasksCount = 0;
 
-/** 最近一次 handleTask 的 event：resume 触发派发时复用 */
-let dispatchEvent: any = null;
 /** Dock/任务栏进度条目标窗口 */
 let progressWindow: BrowserWindow | null = null;
 
-function hasRunnableQueuedTasks(): boolean {
-  return processingQueue.some((item) => {
-    const runtime = projectRuntimes.get(item.projectId);
-    return !runtime?.paused && !runtime?.cancelled;
+export function isTaskDispatchSuspended() {
+  return dispatchSuspended;
+}
+
+export function setTaskDispatchSuspended(suspended: boolean) {
+  dispatchSuspended = suspended;
+  if (!suspended) scheduleDispatch();
+}
+
+export function transcriptionQueueCounts() {
+  return { queued: processingQueue.size, active: activeTasksCount };
+}
+
+export function shutdownTranscription() {
+  for (const runtime of projectRuntimes.values()) {
+    if (!runtime.active) continue;
+    runtime.cancelled = true;
+    runtime.controller.abort();
+    killFfmpegForFiles([...runtime.activeFiles]);
+  }
+}
+
+function scheduleDispatch() {
+  if (
+    dispatchScheduled ||
+    dispatchSuspended ||
+    !processingQueue.size ||
+    activeTasksCount >= maxConcurrentTasks
+  )
+    return;
+  dispatchScheduled = true;
+  setImmediate(() => {
+    dispatchScheduled = false;
+    if (!dispatchSuspended) dispatchTasks();
   });
+}
+
+function hasRunnableQueuedTasks(): boolean {
+  for (const projectId of queuedByProject.keys()) {
+    const runtime = projectRuntimes.get(projectId);
+    if (!runtime?.paused && !runtime?.cancelled) return true;
+  }
+  return false;
+}
+
+function enqueueFile(task: QueueItem) {
+  let project = queuedByProject.get(task.projectId);
+  if (!project) queuedByProject.set(task.projectId, (project = new Set()));
+  project.add(task);
+  processingQueue.add(task);
+}
+
+function takeQueuedFile(task: QueueItem) {
+  processingQueue.delete(task);
+  const project = queuedByProject.get(task.projectId);
+  project?.delete(task);
+  if (!project?.size) queuedByProject.delete(task.projectId);
+}
+
+function removeQueuedProject(projectId: string): number {
+  const tasks = queuedByProject.get(projectId);
+  if (!tasks) return 0;
+  for (const task of tasks) processingQueue.delete(task);
+  queuedByProject.delete(projectId);
+  return tasks.size;
 }
 
 function syncTranscriptionPowerSaveBlocker() {
@@ -135,7 +198,7 @@ function syncTranscriptionPowerSaveBlocker() {
  * 正在执行 + 排队中的转写任务总数。供关闭窗口提示展示「仍在处理 N 个任务」。
  */
 export function getTranscriptionBusyCount(): number {
-  return activeTasksCount + processingQueue.length;
+  return activeTasksCount + processingQueue.size;
 }
 
 /**
@@ -147,9 +210,16 @@ export function isTranscriptionBusy(): boolean {
 
 export function isTaskProjectBusy(projectId: string): boolean {
   return (
-    isRunLocked(taskRunService()?.get(projectId)) ||
+    Boolean(taskRunService()?.isWriting(projectId)) ||
+    isRunLocked(taskRunService()?.summary(projectId)) ||
+    isTaskProjectExecuting(projectId)
+  );
+}
+
+export function isTaskProjectExecuting(projectId: string): boolean {
+  return (
     (projectRuntimes.get(projectId)?.active || 0) > 0 ||
-    processingQueue.some((item) => item.projectId === projectId)
+    queuedByProject.has(projectId)
   );
 }
 
@@ -198,7 +268,7 @@ function updateTaskbarProgress() {
 }
 
 function queuedCount(projectId: string): number {
-  return processingQueue.filter((item) => item.projectId === projectId).length;
+  return queuedByProject.get(projectId)?.size ?? 0;
 }
 
 function sendTaskComplete(event: any, projectId: string, status: string) {
@@ -214,7 +284,7 @@ function finalizeProjectIfDrained(event: any, projectId: string) {
   const runtime = projectRuntimes.get(projectId);
   if (!runtime) return;
   if (runtime.active > 0 || queuedCount(projectId) > 0) return;
-  const run = taskRunService()?.get(projectId);
+  const run = taskRunService()?.summary(projectId);
   if (
     run &&
     ['paused', 'pausing', 'queued', 'running', 'preparing'].includes(run.status)
@@ -228,20 +298,23 @@ function finalizeProjectIfDrained(event: any, projectId: string) {
       ? 'cancelled'
       : 'completed';
   projectRuntimes.delete(projectId);
+  projectChanges.notify(projectId);
   updateTaskbarProgress();
   sendTaskComplete(event, projectId, status);
   if (status === 'completed') notifyProjectDone(event, projectId);
 }
 
 /** 任务派发共用体：渲染层 handleTask 与主进程内部派发（闸门放行）同路径。 */
-function startTaskRun(event: any, input: TaskSubmission): TaskSubmissionResult {
+async function startTaskRun(
+  event: any,
+  input: TaskSubmission,
+): Promise<TaskSubmissionResult> {
+  if (dispatchSuspended) throw new Error('APP_SHUTTING_DOWN');
   const pid = input.projectId;
-  const managed = acceptTaskRun(input);
+  const managed = await acceptTaskRun(input);
   const busyFiles = new Set([
     ...Array.from(projectRuntimes.get(pid)?.activeFiles || []),
-    ...processingQueue
-      .filter((item) => item.projectId === pid)
-      .map((item) => item.file.uuid),
+    ...Array.from(queuedByProject.get(pid) ?? [], (item) => item.file.uuid),
   ]);
   const {
     result,
@@ -257,7 +330,7 @@ function startTaskRun(event: any, input: TaskSubmission): TaskSubmissionResult {
     : persistTaskSubmission(input, busyFiles);
   if (result.duplicate) return result;
   // The durable intent and in-memory queue are published without an await gap.
-  dispatchEvent = event;
+  const idle = !getTranscriptionBusyCount();
   const runtime = ensureRuntime(pid);
   // 重新开始：清除上一轮的暂停/取消残留
   runtime.paused = false;
@@ -265,14 +338,14 @@ function startTaskRun(event: any, input: TaskSubmission): TaskSubmissionResult {
   if (runtime.controller.signal.aborted) {
     runtime.controller = new AbortController();
   }
-  processingQueue.push(
-    ...files.map((file) => ({
+  for (const file of files)
+    enqueueFile({
+      event,
       file,
       formData,
       projectId: pid,
       runId: managed?.run.runId,
-    })),
-  );
+    });
   runtime.total += files.length;
   updateTaskbarProgress();
   syncTranscriptionPowerSaveBlocker();
@@ -280,15 +353,13 @@ function startTaskRun(event: any, input: TaskSubmission): TaskSubmissionResult {
   const concurrency = Number(formData.maxConcurrentTasks);
   maxConcurrentTasks =
     Number.isInteger(concurrency) && concurrency > 0 ? concurrency : 3;
-  if (!isProcessing) {
-    isProcessing = true;
-    if (managed) void processNextTasks(event);
-    else void initializeTaskRun(event, formData, files);
-  }
+  if (idle && !managed) warmUpTaskRun(formData, files);
+  projectChanges.notify(pid);
+  scheduleDispatch();
   return result;
 }
 
-async function initializeTaskRun(event: any, formData: any, files: IFiles[]) {
+function warmUpTaskRun(formData: any, files: IFiles[]) {
   // 预热 sidecar：把冷启动成本移出首个文件关键路径（faster-whisper 等需运行时引擎）。
   // ensureStarted 成功后再 prewarm（按引擎预加载模型），与首个文件的音频抽取并行，
   // 避免 FunASR 等首个 transcribe 因首次加载原生库/ONNX 过慢而长时间卡在 0%。
@@ -300,7 +371,6 @@ async function initializeTaskRun(event: any, formData: any, files: IFiles[]) {
           /\.(srt|vtt|ass|ssa|txt)$/i.test(file.filePath),
       )
     ) {
-      processNextTasks(event);
       return;
     }
     // 按本批任务携带的引擎预热（缺省回退全局/默认）。
@@ -320,7 +390,6 @@ async function initializeTaskRun(event: any, formData: any, files: IFiles[]) {
   } catch (e) {
     logMessage(`engine warmup skipped: ${e}`, 'warning');
   }
-  processNextTasks(event);
 }
 
 /**
@@ -340,15 +409,13 @@ function queueManagedRun(
   runtime.cancelled = false;
   if (runtime.controller.signal.aborted)
     runtime.controller = new AbortController();
+  const requested = fileIds && new Set(fileIds);
+  const queued = new Set(
+    Array.from(queuedByProject.get(projectId) ?? [], (item) => item.file.uuid),
+  );
   for (const file of run.files) {
-    if (fileIds && !fileIds.includes(file.fileId)) continue;
-    if (
-      runtime.activeFiles.has(file.fileId) ||
-      processingQueue.some(
-        (item) =>
-          item.projectId === projectId && item.file.uuid === file.fileId,
-      )
-    )
+    if (requested && !requested.has(file.fileId)) continue;
+    if (runtime.activeFiles.has(file.fileId) || queued.has(file.fileId))
       continue;
     if (
       !Object.values(file.stages).some(
@@ -360,7 +427,8 @@ function queueManagedRun(
       )
     )
       continue;
-    processingQueue.push({
+    enqueueFile({
+      event,
       projectId,
       runId: run.runId,
       file: file.projection,
@@ -368,14 +436,12 @@ function queueManagedRun(
     });
   }
   runtime.total = run.files.length;
-  dispatchEvent = event;
-  isProcessing = true;
-  void processNextTasks(event);
+  syncTranscriptionPowerSaveBlocker();
+  projectChanges.notify(projectId);
+  scheduleDispatch();
 }
 function cancelManagedRuntime(projectId: string, event: any) {
-  processingQueue = processingQueue.filter(
-    (item) => item.projectId !== projectId,
-  );
+  removeQueuedProject(projectId);
   const runtime = projectRuntimes.get(projectId);
   if (runtime) {
     runtime.cancelled = true;
@@ -384,14 +450,18 @@ function cancelManagedRuntime(projectId: string, event: any) {
     killFfmpegForFiles([...runtime.activeFiles]);
   }
   finalizeProjectIfDrained(event, projectId);
+  projectChanges.notify(projectId);
+  syncTranscriptionPowerSaveBlocker();
+  scheduleDispatch();
 }
-export function enqueueProjectFiles(
+export async function enqueueProjectFiles(
   projectId: string,
   files: IFiles[],
   formData: any,
-): boolean {
+): Promise<boolean> {
   const event = backgroundEvent;
   try {
+    if (dispatchSuspended) throw new Error('APP_SHUTTING_DOWN');
     const run = taskRunService()?.get(projectId);
     if (run && isRunLocked(run)) {
       queueManagedRun(
@@ -401,13 +471,15 @@ export function enqueueProjectFiles(
       );
       return true;
     }
-    return startTaskRun(event, {
-      files,
-      formData,
-      projectId,
-      resumeLegacy: true,
-      requestId: randomUUID(),
-    }).success;
+    return (
+      await startTaskRun(event, {
+        files,
+        formData,
+        projectId,
+        resumeLegacy: true,
+        requestId: randomUUID(),
+      })
+    ).success;
   } catch (error) {
     logMessage(`enqueueProjectFiles failed: ${error}`, 'error');
     return false;
@@ -417,33 +489,48 @@ export function enqueueProjectFiles(
 /** Durable, idempotent handoff from another main-process workflow. */
 export function enqueueTaskSubmission(
   input: TaskSubmission,
-): TaskSubmissionResult {
+): Promise<TaskSubmissionResult> {
   return startTaskRun(backgroundEvent, input);
 }
 
+function onTaskCommand(
+  channel: string,
+  handler: (event: any, projectId?: string) => Promise<void>,
+) {
+  ipcMain.on(channel, async (event, projectId?: string) => {
+    try {
+      if (dispatchSuspended) throw new Error('APP_SHUTTING_DOWN');
+      await handler(event, projectId);
+    } catch (error) {
+      if (event.sender.isAutomation) throw error;
+      logMessage(`${channel}: ${error}`, 'error');
+      if (!event.sender.isDestroyed?.())
+        event.sender.send('message', String(error));
+    }
+  });
+}
+
 export function setupTaskProcessor(mainWindow: BrowserWindow) {
-  setLegacyTaskBusyResolver(
-    (projectId) =>
-      (projectRuntimes.get(projectId)?.active || 0) > 0 ||
-      processingQueue.some((item) => item.projectId === projectId),
-  );
+  setLegacyTaskBusyResolver(isTaskProjectExecuting);
   progressWindow = mainWindow;
-  ipcMain.handle('taskRuns:command', (event, input) => {
+  ipcMain.handle('taskRuns:command', async (event, input) => {
+    if (dispatchSuspended) throw new Error('APP_SHUTTING_DOWN');
     const service = taskRunService();
     if (!service) throw new Error('TASK_RUNTIME_NOT_INITIALIZED');
-    const run = service.command(input);
+    const run = await service.command(input);
     if (input.command === 'pause') ensureRuntime(input.projectId).paused = true;
     if (input.command === 'resume' || input.command === 'retry')
       queueManagedRun(input.projectId, undefined, event);
     if (input.command === 'cancel')
       cancelManagedRuntime(input.projectId, event);
+    syncTranscriptionPowerSaveBlocker();
     return run;
   });
   ipcMain.handle(
     'submitTask',
-    (event, payload: TaskSubmission): TaskSubmissionResult => {
+    async (event, payload: TaskSubmission): Promise<TaskSubmissionResult> => {
       try {
-        return startTaskRun(event, payload);
+        return await startTaskRun(event, payload);
       } catch (error) {
         return {
           success: false,
@@ -459,7 +546,7 @@ export function setupTaskProcessor(mainWindow: BrowserWindow) {
       payload: { files: IFiles[]; formData: any; projectId?: string },
     ) => {
       try {
-        startTaskRun(event, {
+        await startTaskRun(event, {
           ...payload,
           projectId: payload.projectId || DEFAULT_PROJECT_ID,
           requestId: randomUUID(),
@@ -473,11 +560,11 @@ export function setupTaskProcessor(mainWindow: BrowserWindow) {
     },
   );
 
-  ipcMain.on('pauseTask', (event, projectId?: string) => {
+  onTaskCommand('pauseTask', async (_event, projectId?: string) => {
     if (projectId) {
       const run = taskRunService()?.get(projectId);
       if (run)
-        taskRunService()!.command({
+        await taskRunService()!.command({
           projectId,
           expectedRunId: run.runId,
           requestId: randomUUID(),
@@ -487,25 +574,25 @@ export function setupTaskProcessor(mainWindow: BrowserWindow) {
       syncTranscriptionPowerSaveBlocker();
       return;
     }
-    projectRuntimes.forEach((runtime, id) => {
+    for (const [id, runtime] of projectRuntimes) {
       const run = taskRunService()?.get(id);
       if (run && isRunLocked(run))
-        taskRunService()!.command({
+        await taskRunService()!.command({
           projectId: id,
           expectedRunId: run.runId,
           requestId: randomUUID(),
           command: 'pause',
         });
       runtime.paused = true;
-    });
+    }
     syncTranscriptionPowerSaveBlocker();
   });
 
-  ipcMain.on('resumeTask', (event, projectId?: string) => {
+  onTaskCommand('resumeTask', async (event, projectId?: string) => {
     if (projectId) {
       const run = taskRunService()?.get(projectId);
       if (run) {
-        taskRunService()!.command({
+        await taskRunService()!.command({
           projectId,
           expectedRunId: run.runId,
           requestId: randomUUID(),
@@ -518,10 +605,10 @@ export function setupTaskProcessor(mainWindow: BrowserWindow) {
       }
       ensureRuntime(projectId).paused = false;
     } else {
-      projectRuntimes.forEach((runtime, id) => {
+      for (const [id, runtime] of projectRuntimes) {
         const run = taskRunService()?.get(id);
         if (run?.status === 'paused') {
-          taskRunService()!.command({
+          await taskRunService()!.command({
             projectId: id,
             expectedRunId: run.runId,
             requestId: randomUUID(),
@@ -530,36 +617,31 @@ export function setupTaskProcessor(mainWindow: BrowserWindow) {
           queueManagedRun(id, undefined, event);
         }
         runtime.paused = false;
-      });
+      }
     }
     syncTranscriptionPowerSaveBlocker();
-    if (processingQueue.length > 0) {
-      isProcessing = true;
-      processNextTasks(dispatchEvent || event);
-    }
+    scheduleDispatch();
   });
 
-  ipcMain.on('cancelTask', (event, projectId?: string) => {
+  onTaskCommand('cancelTask', async (event, projectId?: string) => {
     const ids = projectId
       ? [projectId]
       : Array.from(
           new Set([
             ...Array.from(projectRuntimes.keys()),
-            ...processingQueue.map((item) => item.projectId),
+            ...queuedByProject.keys(),
           ]),
         );
     for (const id of ids) {
       const run = taskRunService()?.get(id);
       if (run && isRunLocked(run))
-        taskRunService()!.command({
+        await taskRunService()!.command({
           projectId: id,
           expectedRunId: run.runId,
           requestId: randomUUID(),
           command: 'cancel',
         });
-      const beforeCount = processingQueue.length;
-      processingQueue = processingQueue.filter((item) => item.projectId !== id);
-      const removedCount = beforeCount - processingQueue.length;
+      const removedCount = removeQueuedProject(id);
       const runtime = projectRuntimes.get(id);
       if (runtime) {
         runtime.total = Math.max(runtime.total - removedCount, 0);
@@ -583,6 +665,7 @@ export function setupTaskProcessor(mainWindow: BrowserWindow) {
         projectRuntimes.delete(id);
         sendTaskComplete(event, id, 'cancelled');
       }
+      projectChanges.notify(id);
     }
     // 全局取消（未指定工程）时仍广播 cancelActive 作为兜底：
     // 此时所有工程都要停，不存在误伤面。
@@ -597,17 +680,18 @@ export function setupTaskProcessor(mainWindow: BrowserWindow) {
     }
     updateTaskbarProgress();
     syncTranscriptionPowerSaveBlocker();
+    scheduleDispatch();
   });
 
   // 获取指定工程的任务状态（无 projectId 时回退全局语义）
   ipcMain.handle('getTaskStatus', (event, projectId?: string) => {
     if (!projectId) {
-      return activeTasksCount > 0 || processingQueue.length > 0
+      return activeTasksCount > 0 || processingQueue.size > 0
         ? 'running'
         : 'idle';
     }
     const runtime = projectRuntimes.get(projectId);
-    const run = taskRunService()?.get(projectId);
+    const run = taskRunService()?.summary(projectId);
     if (run)
       return ['succeeded', 'failed', 'interrupted', 'cancelled'].includes(
         run.status,
@@ -689,120 +773,112 @@ function notifyProjectDone(event, projectId?: string) {
 /** 取出最多 limit 个可派发项（跳过暂停/已取消工程），其余留在队列 */
 function takeEligibleItems(limit: number): QueueItem[] {
   const taken: QueueItem[] = [];
-  const rest: QueueItem[] = [];
   for (const item of processingQueue) {
+    if (taken.length >= limit) break;
     const runtime = projectRuntimes.get(item.projectId);
-    if (taken.length < limit && !runtime?.paused && !runtime?.cancelled) {
-      taken.push(item);
-    } else {
-      rest.push(item);
-    }
+    if (runtime?.paused || runtime?.cancelled) continue;
+    takeQueuedFile(item);
+    taken.push(item);
   }
-  processingQueue = rest;
   return taken;
 }
 
-async function processNextTasks(event) {
-  syncTranscriptionPowerSaveBlocker();
-  // 队列与执行均清空：全局收工
-  if (processingQueue.length === 0 && activeTasksCount === 0) {
-    isProcessing = false;
-    return;
-  }
-
-  // 任务级并发统一遵循用户配置的 maxConcurrentTasks。
-  // 受限引擎（faster-whisper / sherpa ASR 共享单 sidecar/worker）
-  // 不再在此钳制整个队列：其「转写阶段」由 transcribeGate 按执行体组排队，
-  // 排队期间同批其它文件的音频提取 / 翻译 / 云端转写照常并行（阶段流水线）。
+function dispatchTasks() {
   const availableSlots = maxConcurrentTasks - activeTasksCount;
+  if (availableSlots <= 0) return;
+  for (const task of takeEligibleItems(availableSlots))
+    void processQueuedFile(task);
+}
 
-  if (availableSlots > 0) {
-    const tasksToProcess = takeEligibleItems(availableSlots);
-    if (tasksToProcess.length > 0) {
-      const translationProviders = store.get('translationProviders');
-
-      tasksToProcess.forEach(async (task) => {
-        const runtime = ensureRuntime(task.projectId);
-        const fileUuid = task.file?.uuid;
-        activeTasksCount++;
-        runtime.active++;
-        if (fileUuid) runtime.activeFiles.add(fileUuid);
-        try {
-          if (task.runId) {
-            const { createDesktopStageExecutor } = await import(
-              './taskRuns/adapters'
-            );
-            const result = await executeFileRun({
-              service: taskRunService()!,
-              projectId: task.projectId,
-              runId: task.runId,
-              fileId: fileUuid,
-              signal: runtime.controller.signal,
-              execute: createDesktopStageExecutor(event.sender),
-            });
-            if (result === 'paused') {
-              runtime.paused = true;
-              processingQueue.push(task);
-              runtime.completed--;
-            }
-            return;
-          }
-          const baseProvider = translationProviders.find(
-            (p) => p.id === task.formData.translateProvider,
-          );
-
-          // 找不到服务商（'-1' 残留或已删除）时不加载扩展参数；
-          // 是否报错由翻译阶段判定，转写等阶段照常执行
-          const fallbackBaseProviders = resolveProviderFallbacks(
-            translationProviders,
-            baseProvider,
-          );
-          const providerCandidates = baseProvider
-            ? await Promise.all(
-                [baseProvider, ...fallbackBaseProviders].map((candidate) =>
-                  createExtendedProvider(candidate),
-                ),
-              )
-            : [];
-          const extendedProvider = providerCandidates[0];
-
-          await runWithTaskContext(
-            {
-              projectId: task.projectId,
-              fileUuid,
-              signal: runtime.controller.signal,
-            },
-            () =>
-              processFile(
-                wrapTaskEvent(event),
-                task.file as IFiles,
-                task.formData,
-                extendedProvider,
-                providerCandidates.slice(1),
-              ),
-          );
-        } catch (error) {
-          event.sender.send('message', error);
-        } finally {
-          activeTasksCount--;
-          runtime.active--;
-          runtime.completed++;
-          if (fileUuid) runtime.activeFiles.delete(fileUuid);
-          finalizeProjectIfDrained(event, task.projectId);
-          syncTranscriptionPowerSaveBlocker();
-          updateTaskbarProgress();
-          // 处理完一个任务后，检查是否可以启动新任务
-          processNextTasks(event);
-        }
+async function processQueuedFile(task: QueueItem) {
+  const { event, projectId } = task;
+  const runtime = ensureRuntime(projectId);
+  const fileUuid = task.file?.uuid;
+  activeTasksCount++;
+  runtime.active++;
+  if (fileUuid) runtime.activeFiles.add(fileUuid);
+  let paused = false;
+  let deferred = false;
+  try {
+    if (task.runId) {
+      const { createDesktopStageExecutor } = await import(
+        './taskRuns/adapters'
+      );
+      const result = await executeFileRun({
+        service: taskRunService()!,
+        projectId: task.projectId,
+        runId: task.runId,
+        fileId: fileUuid,
+        signal: runtime.controller.signal,
+        canStartStage: () => !dispatchSuspended,
+        execute: createDesktopStageExecutor(event.sender),
       });
+      paused = result === 'paused';
+      deferred = result === 'deferred';
+      return;
     }
-  }
+    const translationProviders = store.get('translationProviders') || [];
+    const baseProvider = translationProviders.find(
+      (p) => p.id === task.formData.translateProvider,
+    );
 
-  // 有任务在跑（100ms）或队列里还躺着暂停项（500ms）：保持轮询，
-  // 这样 handleTask/resumeTask 之后的新增项总能被派发
-  if (activeTasksCount > 0) {
-    setTimeout(() => processNextTasks(event), 100);
-  } else if (processingQueue.length > 0) {
-    setTimeout(() => processNextTasks(event), 500);
+    // 找不到服务商（'-1' 残留或已删除）时不加载扩展参数；
+    // 是否报错由翻译阶段判定，转写等阶段照常执行
+    const fallbackBaseProviders = resolveProviderFallbacks(
+      translationProviders,
+      baseProvider,
+    );
+    const providerCandidates = baseProvider
+      ? await Promise.all(
+          [baseProvider, ...fallbackBaseProviders].map((candidate) =>
+            createExtendedProvider(candidate),
+          ),
+        )
+      : [];
+    const extendedProvider = providerCandidates[0];
+
+    await runWithTaskContext(
+      {
+        projectId: task.projectId,
+        fileUuid,
+        signal: runtime.controller.signal,
+      },
+      () =>
+        processFile(
+          wrapTaskEvent(event),
+          task.file as IFiles,
+          task.formData,
+          extendedProvider,
+          providerCandidates.slice(1),
+        ),
+    );
+  } catch (error) {
+    if (!event.sender.isDestroyed?.()) event.sender.send('message', error);
+  } finally {
+    activeTasksCount--;
+    runtime.active--;
+    runtime.completed++;
+    if (fileUuid) runtime.activeFiles.delete(fileUuid);
+    try {
+      const status = taskRunService()?.summary(projectId)?.status;
+      if (
+        (paused || deferred) &&
+        !runtime.cancelled &&
+        status &&
+        ['paused', 'pausing', 'queued', 'running', 'waiting_review'].includes(
+          status,
+        )
+      ) {
+        // Resume can commit while this file is returning its paused result.
+        runtime.paused = status === 'paused' || status === 'pausing';
+        enqueueFile(task);
+        runtime.completed--;
+      }
+      finalizeProjectIfDrained(event, projectId);
+    } finally {
+      syncTranscriptionPowerSaveBlocker();
+      updateTaskbarProgress();
+      scheduleDispatch();
+    }
   }
 }

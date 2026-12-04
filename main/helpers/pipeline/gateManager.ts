@@ -86,11 +86,11 @@ export interface ReleaseGateResult {
 /**
  * 放行：仅 review→passed（并发保护），落库后按任务配置快照重新派发续跑。
  */
-export function releaseGate(
+export async function releaseGate(
   projectId: string,
   gate: GateKind,
   fileUuids?: string[],
-): ReleaseGateResult | { error: string } {
+): Promise<ReleaseGateResult | { error: string }> {
   const item = getWorkItemById(projectId);
   if (!item || !Array.isArray(item.pipelineFiles)) {
     return { error: 'task not found' };
@@ -143,7 +143,7 @@ export function releaseGate(
           .digest('hex');
       }
       try {
-        service!.releaseReview({
+        await service!.releaseReview({
           projectId,
           runId: run.runId,
           fileId: file.uuid,
@@ -158,7 +158,11 @@ export function releaseGate(
       }
     }
   }
-  const dispatched = enqueueProjectFiles(projectId, releasedFiles, snapshot);
+  const dispatched = await enqueueProjectFiles(
+    projectId,
+    releasedFiles,
+    snapshot,
+  );
   if (!dispatched) return { error: 'TASK_GATE_SUBMISSION_FAILED' };
   logMessage(
     `gate released: ${gate} × ${releasedFiles.length} file(s) in ${projectId} (dispatched=${dispatched})`,

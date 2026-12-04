@@ -16,7 +16,7 @@ export interface AutomationReclaimInput {
   outputDirectory(jobId: string): string;
   receiptPath(jobId: string): string;
   /** Forgets a job and removes its receipt. */
-  discard(jobId: string): void;
+  discard(jobId: string): void | Promise<void>;
   /**
    * Tests whether a record that remains still points at a path. References found in the
    * files that `ignore` selects do not count.
@@ -123,7 +123,7 @@ export async function reclaimAutomationJobs(
           (stat) => stat.size,
           () => undefined,
         );
-        input.discard(job.id);
+        await input.discard(job.id);
         if (size !== undefined) {
           report.files += 1;
           report.bytes += size;

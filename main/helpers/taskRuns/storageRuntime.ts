@@ -23,7 +23,7 @@ import {
 } from './deletionReclaim';
 import { readJson, referencedPaths, walkFiles } from './storageIO';
 import { withTaskStorageMaintenance } from './maintenance';
-import { hasTaskResultWrites } from './access';
+import { hasTaskResultWrites, taskRunService } from './access';
 import { logMessage } from '../logger';
 import { createProofreadDraftStore } from '../proofreadDraftStore';
 import { createQualityReviewStore } from '../qualityReviewStore';
@@ -52,6 +52,9 @@ async function metadataFiles(
   ignore?: (file: string) => boolean,
 ) {
   const files = new Set<string>(scope === 'drafts' ? [] : [store.path]);
+  const workItemsFile = path.join(app.getPath('userData'), 'work-items.json');
+  if (scope !== 'drafts' && fs.existsSync(workItemsFile))
+    files.add(workItemsFile);
   for (const name of [
     'proofread-data',
     DRAFT_DIRECTORY,
@@ -229,6 +232,7 @@ export function cleanTaskStorage() {
       if (
         liveWorkspaces.size ||
         hasTaskResultWrites() ||
+        taskRunService()?.hasWrites() ||
         manifests
           .all()
           .some((run) =>

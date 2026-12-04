@@ -12,11 +12,9 @@ const zh = path.join(root, 'lesson.zh.srt');
 fs.writeFileSync(media, 'media fixture');
 fs.writeFileSync(en, '1\n00:00:00,000 --> 00:00:01,000\nOfficial English\n');
 fs.writeFileSync(zh, '1\n00:00:00,000 --> 00:00:01,000\nChinese fixture\n');
-let checks = 0;
+const checks = [];
 function check(name, run) {
-  run();
-  checks++;
-  console.log(`PASS ${name}`);
+  checks.push({ name, run });
 }
 
 function harness(initial) {
@@ -223,7 +221,7 @@ function harness(initial) {
       return config;
     },
     handoff() {
-      pipeline.handoffDownloadEntry('batch', 'entry');
+      return pipeline.handoffDownloadEntry('batch', 'entry');
     },
     state() {
       return items.getWorkItemById('batch').downloadEntries[0].pipeline;
@@ -323,11 +321,11 @@ check(
 );
 check(
   'a recipe that only generates subtitles delivers the source as <name>.srt, not <name>_temp.srt',
-  () => {
+  async () => {
     // The factory default of 「保存源字幕文件」 is 不保存; for a task that only generates
     // subtitles the source is the deliverable, so the task has to be created with 文件名.
     // Everything below is read from the child task the batch actually created.
-    const dispatched = (
+    const dispatched = async (
       patch,
       { entry = { subtitlePaths: [] }, setup } = {},
     ) => {
@@ -335,22 +333,29 @@ check(
       h.readiness.models = ['base'];
       setup?.(h);
       h.seed(patch, entry);
-      h.handoff();
+      await h.handoff();
       assert.equal(h.state().status, 'submitted', h.state().error);
       return h.items.getWorkItemById(h.state().projectId).configSnapshot
         .sourceSrtSaveOption;
     };
-    assert.equal(dispatched({}), 'fileName', 'the factory default');
-    assert.equal(dispatched({ sourceSrtSaveOption: 'noSave' }), 'fileName');
-    assert.equal(dispatched({ sourceSrtSaveOption: '' }), 'fileName', 'empty');
+    assert.equal(await dispatched({}), 'fileName', 'the factory default');
     assert.equal(
-      dispatched({ sourceSrtSaveOption: undefined }),
+      await dispatched({ sourceSrtSaveOption: 'noSave' }),
+      'fileName',
+    );
+    assert.equal(
+      await dispatched({ sourceSrtSaveOption: '' }),
+      'fileName',
+      'empty',
+    );
+    assert.equal(
+      await dispatched({ sourceSrtSaveOption: undefined }),
       'fileName',
       'nothing stored',
     );
     for (const choice of ['fileName', 'fileNameWithLang', 'custom'])
       assert.equal(
-        dispatched({ sourceSrtSaveOption: choice }),
+        await dispatched({ sourceSrtSaveOption: choice }),
         choice,
         `an explicit choice (${choice}) is the user's`,
       );
@@ -374,7 +379,7 @@ check(
         },
       ]);
     assert.equal(
-      dispatched(translating, { setup: withProvider }),
+      await dispatched(translating, { setup: withProvider }),
       'noSave',
       'a task that also translates',
     );
@@ -382,32 +387,32 @@ check(
 );
 check(
   'official subtitles bypass missing ASR and never duplicate accepted or deleted child',
-  () => {
+  async () => {
     const h = harness();
     h.seed();
-    h.handoff();
+    await h.handoff();
     assert.equal(h.state().status, 'submitted');
     assert.equal(h.count(), 1);
     const child = h.items.getWorkItemById(h.state().projectId);
     assert.equal(child.pipelineFiles[0].providedSubtitlePath, en);
-    h.handoff();
+    await h.handoff();
     h.items.deleteWorkItem(child.id);
-    h.handoff();
+    await h.handoff();
     assert.equal(h.count(), 1);
   },
 );
 check(
   'missing ASR blocks handoff only, retry retains original recipe and files',
-  () => {
+  async () => {
     const h = harness();
     h.seed({}, { subtitlePaths: [] });
-    h.handoff();
+    await h.handoff();
     assert.match(h.state().error, /ASR_REQUIRED/);
     const original = structuredClone(h.state().submission);
     h.store.set('taskRecipes', []);
     h.store.set('userConfig', { model: 'other' });
     h.readiness.models = ['base'];
-    h.handoff();
+    await h.handoff();
     assert.equal(h.state().status, 'submitted');
     assert.deepEqual(
       h.items.getWorkItemById(h.state().projectId).configSnapshot,
@@ -417,16 +422,16 @@ check(
 );
 check(
   'cloud fallback requires explicit consent and exact configured model',
-  () => {
+  async () => {
     const h = harness();
     h.seed(
       { transcriptionEngine: 'cloud', model: 'asr', asrProviderId: 'cloud' },
       { subtitlePaths: [] },
     );
-    h.handoff();
+    await h.handoff();
     assert.match(h.state().error, /CLOUD_CONSENT_REQUIRED/);
     h.store.set('settings', { cloudUploadConsent: true });
-    h.handoff();
+    await h.handoff();
     assert.match(h.state().error, /ASR_REQUIRED/);
     h.store.set('asrProviders', [
       {
@@ -438,202 +443,205 @@ check(
         models: 'other',
       },
     ]);
-    h.handoff();
+    await h.handoff();
     assert.match(h.state().error, /ASR_REQUIRED/);
     h.store.set('asrProviders', [
       { ...h.store.get('asrProviders')[0], models: 'asr' },
     ]);
-    h.handoff();
+    await h.handoff();
     assert.equal(h.state().status, 'submitted');
   },
 );
 check(
   'official-only cloud config never requires upload consent or provider',
-  () => {
+  async () => {
     const h = harness();
     h.seed({ transcriptionEngine: 'cloud', asrProviderId: 'deleted' });
-    h.handoff();
+    await h.handoff();
     assert.equal(h.state().status, 'submitted');
   },
 );
 check(
   'pending disk failure prevents enqueue; repaired retry succeeds once',
-  () => {
+  async () => {
     const h = harness();
     h.seed();
     h.fail(1);
-    h.handoff();
+    await h.handoff();
     assert.match(h.state().error, /ENOSPC/);
     assert.equal(h.count(), 0);
-    h.handoff();
+    await h.handoff();
     assert.equal(h.count(), 1);
     assert.equal(h.state().status, 'submitted');
   },
 );
 check(
   'lost acknowledgement reconciles accepted receipt without requeue',
-  () => {
+  async () => {
     const h = harness();
     h.seed();
     h.after(() => {
       throw new Error('ACK_LOST');
     });
-    h.handoff();
+    await h.handoff();
     assert.match(h.state().error, /ACK_LOST/);
     assert.equal(h.count(), 1);
     const resumed = harness(h.disk());
-    resumed.handoff();
+    await resumed.handoff();
     assert.equal(resumed.state().status, 'submitted');
     assert.equal(resumed.count(), 0);
   },
 );
 check(
   'crash after accepted child and before parent commit recovers without replay',
-  () => {
+  async () => {
     const h = harness();
     h.seed();
     h.after(() => h.fail(2));
-    assert.throws(() => h.handoff(), /ENOSPC/);
+    await assert.rejects(() => h.handoff(), /ENOSPC/);
     assert.equal(h.state().status, 'pending');
     const resumed = harness(h.disk());
-    resumed.pipeline.recoverDownloadHandoffs();
+    await resumed.pipeline.recoverDownloadHandoffs();
     assert.equal(resumed.state().status, 'submitted');
     assert.equal(resumed.count(), 0);
   },
 );
 check(
   'restart dispatches durable unaccepted intent, but never retries explicit failures',
-  () => {
+  async () => {
     const h = harness();
     h.seed();
     const resumed = harness(h.disk());
-    resumed.pipeline.recoverDownloadHandoffs();
+    await resumed.pipeline.recoverDownloadHandoffs();
     assert.equal(resumed.count(), 1);
     const failed = harness();
     failed.seed({}, { subtitlePaths: [] });
-    failed.handoff();
+    await failed.handoff();
     const again = harness(failed.disk());
     again.readiness.models = ['base'];
-    again.pipeline.recoverDownloadHandoffs();
+    await again.pipeline.recoverDownloadHandoffs();
     assert.equal(again.count(), 0);
     assert.equal(again.state().status, 'error');
   },
 );
-check('changed pending request cannot claim an unrelated receipt', () => {
+check('changed pending request cannot claim an unrelated receipt', async () => {
   const h = harness();
   h.seed();
   h.after(() => {
     throw new Error('ACK_LOST');
   });
-  h.handoff();
+  await h.handoff();
   const batch = h.items.getWorkItemById('batch');
   batch.downloadEntries[0].pipeline.submission.formData.model = 'tampered';
   h.items.saveWorkItem(batch, { durable: true });
-  h.handoff();
+  await h.handoff();
   assert.match(h.state().error, /REQUEST_CONFLICT/);
   assert.equal(h.count(), 1);
 });
 check(
   'missing media and malformed subtitle stay visible and repairable',
-  () => {
+  async () => {
     const h = harness();
     h.seed({}, { outputPath: path.join(root, 'missing.mp4') });
-    h.handoff();
+    await h.handoff();
     assert.equal(h.state().status, 'error');
     assert.equal(h.count(), 0);
     const invalid = path.join(root, 'lesson.fr.srt');
     fs.writeFileSync(invalid, 'not a subtitle');
     const bad = harness();
     bad.seed({ sourceLanguage: 'fr' }, { subtitlePaths: [invalid] });
-    bad.handoff();
+    await bad.handoff();
     assert.match(bad.state().error, /SUBTITLE_INVALID/);
     assert.equal(bad.count(), 0);
   },
 );
-check('TTS validates provider, exact voice, local runtime and language', () => {
-  const dub = {
-    engine: { kind: 'cloud', providerId: 'tts' },
-    voice: 'alloy',
-    globalSpeed: 1,
-  };
-  const h = harness();
-  h.seed({ dub });
-  h.handoff();
-  assert.match(h.state().error, /TTS_REQUIRED/);
-  h.store.set('ttsProviders', [
-    {
-      id: 'tts',
-      name: 'TTS',
-      type: 'openaiCompatible',
-      apiUrl: 'https://example.com/v1',
-      apiKey: 'test',
-      model: 'tts',
-      voices: 'other',
-    },
-  ]);
-  h.handoff();
-  assert.match(h.state().error, /VOICE_REQUIRED/);
-  h.store.set('ttsProviders', [
-    { ...h.store.get('ttsProviders')[0], voices: 'alloy' },
-  ]);
-  h.handoff();
-  assert.equal(h.state().status, 'submitted');
-  const local = harness();
-  local.seed({
-    dub: {
-      ...dub,
-      engine: { kind: 'local', modelId: 'vits-zh-aishell3' },
-      voice: '0',
-    },
-  });
-  local.handoff();
-  assert.match(local.state().error, /TTS_REQUIRED/);
-  local.readiness.sherpa = true;
-  local.readiness.tts = true;
-  local.handoff();
-  assert.match(local.state().error, /TTS_LANGUAGE_REQUIRED/);
-  const cloned = harness();
-  cloned.readiness.sherpa = true;
-  cloned.readiness.tts = true;
-  cloned.store.set('clonedVoices', [
-    { id: 'clone', engine: 'zipvoice', language: 'en' },
-  ]);
-  cloned.seed({
-    dub: {
-      ...dub,
-      engine: { kind: 'local', modelId: 'zipvoice-distill-zh-en' },
-      voice: 'clone',
-    },
-  });
-  cloned.handoff();
-  assert.match(cloned.state().error, /VOICE_REQUIRED/);
-});
+check(
+  'TTS validates provider, exact voice, local runtime and language',
+  async () => {
+    const dub = {
+      engine: { kind: 'cloud', providerId: 'tts' },
+      voice: 'alloy',
+      globalSpeed: 1,
+    };
+    const h = harness();
+    h.seed({ dub });
+    await h.handoff();
+    assert.match(h.state().error, /TTS_REQUIRED/);
+    h.store.set('ttsProviders', [
+      {
+        id: 'tts',
+        name: 'TTS',
+        type: 'openaiCompatible',
+        apiUrl: 'https://example.com/v1',
+        apiKey: 'test',
+        model: 'tts',
+        voices: 'other',
+      },
+    ]);
+    await h.handoff();
+    assert.match(h.state().error, /VOICE_REQUIRED/);
+    h.store.set('ttsProviders', [
+      { ...h.store.get('ttsProviders')[0], voices: 'alloy' },
+    ]);
+    await h.handoff();
+    assert.equal(h.state().status, 'submitted');
+    const local = harness();
+    local.seed({
+      dub: {
+        ...dub,
+        engine: { kind: 'local', modelId: 'vits-zh-aishell3' },
+        voice: '0',
+      },
+    });
+    await local.handoff();
+    assert.match(local.state().error, /TTS_REQUIRED/);
+    local.readiness.sherpa = true;
+    local.readiness.tts = true;
+    await local.handoff();
+    assert.match(local.state().error, /TTS_LANGUAGE_REQUIRED/);
+    const cloned = harness();
+    cloned.readiness.sherpa = true;
+    cloned.readiness.tts = true;
+    cloned.store.set('clonedVoices', [
+      { id: 'clone', engine: 'zipvoice', language: 'en' },
+    ]);
+    cloned.seed({
+      dub: {
+        ...dub,
+        engine: { kind: 'local', modelId: 'zipvoice-distill-zh-en' },
+        voice: 'clone',
+      },
+    });
+    await cloned.handoff();
+    assert.match(cloned.state().error, /VOICE_REQUIRED/);
+  },
+);
 check(
   'native subtitle bypass does not bypass diarization or invalid composition',
-  () => {
+  async () => {
     const h = harness();
     h.seed({ speakerDiarization: true });
-    h.handoff();
+    await h.handoff();
     assert.match(h.state().error, /SPEAKERS_REQUIRED/);
     h.readiness.sherpa = true;
     h.readiness.speaker = true;
-    h.handoff();
+    await h.handoff();
     assert.equal(h.state().status, 'submitted');
     const bad = harness();
     bad.seed({ compose: { subtitle: 'none' } });
-    bad.handoff();
+    await bad.handoff();
     assert.match(bad.state().error, /COMPOSE_REQUIRED/);
   },
 );
 check(
   'translation and refinement dependencies are checked independently',
-  () => {
+  async () => {
     const h = harness();
     h.seed({
       taskType: 'generateAndTranslate',
       translateProvider: 'translate',
     });
-    h.handoff();
+    await h.handoff();
     assert.match(h.state().error, /TRANSLATION_REQUIRED/);
     h.store.set('translationProviders', [
       {
@@ -647,7 +655,7 @@ check(
         prompt: '${content}',
       },
     ]);
-    h.handoff();
+    await h.handoff();
     assert.equal(h.state().status, 'submitted');
     const refine = harness();
     refine.readiness.models = ['base'];
@@ -655,11 +663,11 @@ check(
       { aiCorrection: true, refineProvider: 'missing' },
       { subtitlePaths: [] },
     );
-    refine.handoff();
+    await refine.handoff();
     assert.match(refine.state().error, /REFINE_REQUIRED/);
     const native = harness();
     native.seed({ aiCorrection: true, refineProvider: 'missing' });
-    native.handoff();
+    await native.handoff();
     assert.equal(
       native.state().status,
       'submitted',
@@ -724,7 +732,7 @@ check(
 );
 check(
   'every local ASR family requires the selected model and its runtime',
-  () => {
+  async () => {
     for (const engine of [
       'fasterWhisper',
       'funasr',
@@ -735,15 +743,15 @@ check(
       const h = harness();
       const model = engine === 'parakeet' ? 'parakeet-tdt-0.6b-v3' : 'selected';
       h.seed({ transcriptionEngine: engine, model }, { subtitlePaths: [] });
-      h.handoff();
+      await h.handoff();
       assert.match(h.state().error, /ASR_REQUIRED/);
       h.readiness.models = [model];
-      h.handoff();
+      await h.handoff();
       assert.match(h.state().error, /ASR_REQUIRED/);
       h.readiness.runtime = true;
       h.readiness.sherpa = true;
       h.readiness.vad = true;
-      h.handoff();
+      await h.handoff();
       assert.equal(h.state().status, 'submitted', engine);
     }
   },
@@ -776,23 +784,36 @@ check('composition defaults are pinned at batch creation', () => {
 });
 check(
   'retry validates changed official subtitle bytes before acceptance',
-  () => {
+  async () => {
     const h = harness();
     h.seed({ speakerDiarization: true });
-    h.handoff();
+    await h.handoff();
     h.readiness.sherpa = true;
     h.readiness.speaker = true;
     const original = fs.readFileSync(en);
     try {
       fs.writeFileSync(en, 'corrupt');
-      h.handoff();
+      await h.handoff();
       assert.match(h.state().error, /SUBTITLE_INVALID/);
       assert.equal(h.count(), 0);
     } finally {
       fs.writeFileSync(en, original);
     }
-    h.handoff();
+    await h.handoff();
     assert.equal(h.state().status, 'submitted');
   },
 );
-console.log(`Download pipeline: ${checks} scenarios passed. Fixtures: ${root}`);
+
+async function main() {
+  for (const { name, run } of checks) {
+    await run();
+    console.log(`PASS ${name}`);
+  }
+  console.log(`Download pipeline unit tests: ${checks.length} passed.`);
+}
+main()
+  .catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  })
+  .finally(() => fs.rmSync(root, { recursive: true, force: true }));

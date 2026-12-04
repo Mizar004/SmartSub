@@ -1,3 +1,4 @@
+import { setImmediate as yieldToMain } from 'node:timers/promises';
 import fs from 'fs';
 import path from 'path';
 import { app } from 'electron';
@@ -11,7 +12,9 @@ import {
 import { redact, redactDiagnostics } from '../../automation/redact';
 import type { AutomationContext, AutomationJob } from '../../types/automation';
 import { isPipelineWorkItem } from '../../types/workItem';
-import { hasPendingTaskReview, projectRunFiles } from '../../types/taskRun';
+import { isRunLocked, projectRunFiles } from '../../types/taskRun';
+import type { WorkItem } from '../../types/workItem';
+import { projectChanges, waitForTaskChange } from '../helpers/taskChanges';
 import { store } from '../helpers/store';
 import {
   getWorkItems,
@@ -27,7 +30,9 @@ import type { ReclaimReport } from '../helpers/taskRuns/cleanup';
 import {
   enqueueTaskSubmission,
   isTranscriptionBusy,
+  isTaskDispatchSuspended,
   isTaskProjectBusy,
+  isTaskProjectExecuting,
   getTaskProjectSignal,
 } from '../helpers/taskProcessor';
 import { wrapFileObject } from '../helpers/fileUtils';
@@ -152,8 +157,27 @@ const modelSuffix = {
   speakerDiarization: 'SpeakerDiarizationModel',
 };
 
+type ServiceCallOptions = AutomationCallOptions & {
+  signal?: AbortSignal;
+  deferTaskRedaction?: boolean;
+};
+
+const isTaskQuery = (name: string) =>
+  name === 'tasks.list' || name === 'tasks.get' || name === 'tasks.wait';
+const desktopStatuses: Record<string, string> = {
+  waiting: 'queued',
+  done: 'completed',
+  error: 'failed',
+};
+
 export class AutomationService {
-  readonly jobs = new JobStore();
+  readonly jobs = new JobStore((job) => this.watchReview(job));
+  private reviewSubscriptions = new Map<string, () => void>();
+  private activitySnapshots = new WeakMap<WorkItem, unknown>();
+  private artifactSnapshots = new WeakMap<
+    WorkItem,
+    ReturnType<typeof collectArtifacts>
+  >();
   private modelOperation = false;
   private editing = new Set<string>();
   /**
@@ -175,62 +199,139 @@ export class AutomationService {
       protector: scope.protector,
     });
   }
-  private refreshReview(job: AutomationJob) {
-    if (job.status !== 'review' || !job.projectId || this.jobs.isActive(job.id))
-      return;
-    const item = getWorkItemById(job.projectId);
-    if (
-      !item ||
-      (item.status === 'review' && !isTaskProjectBusy(job.projectId))
-    )
-      return;
-    this.jobs.resume(job.id, (ctx) => {
-      ctx.setCancel(() => sendHandler('cancelTask', ctx.event, job.projectId));
-      return this.waitProject(job.projectId!, ctx);
-    });
+  async initialize() {
+    await this.jobs.ready;
+    for (const job of this.jobs.list()) this.watchReview(job);
   }
-  private task(id: string) {
+
+  private watchReview(job: AutomationJob) {
+    const projectId = job.projectId;
+    if (!projectId || job.status !== 'review') {
+      this.reviewSubscriptions.get(job.id)?.();
+      this.reviewSubscriptions.delete(job.id);
+      return;
+    }
+    if (this.jobs.isActive(job.id) || this.reviewSubscriptions.has(job.id))
+      return;
+    const refresh = () => {
+      if (this.jobs.isActive(job.id)) return;
+      const item = getWorkItemById(projectId);
+      if (!item) {
+        this.reviewSubscriptions.get(job.id)?.();
+        this.reviewSubscriptions.delete(job.id);
+        return;
+      }
+      // A read never resumes a job. Only a committed change to its project
+      // (release, completion, cancellation) can move it out of review.
+      if (item.status === 'review') return;
+      this.jobs.resume(job.id, (ctx) => {
+        ctx.setCancel(() => sendHandler('cancelTask', ctx.event, projectId));
+        return this.waitProject(projectId, ctx);
+      });
+    };
+    this.reviewSubscriptions.set(
+      job.id,
+      projectChanges.subscribe(projectId, refresh),
+    );
+    refresh();
+  }
+
+  private pendingReview(projectId?: string) {
+    return Boolean(
+      projectId && taskRunService()?.summary(projectId)?.pendingReview,
+    );
+  }
+
+  private taskStatus(id: string) {
     const job = this.jobs.get(id);
     if (job) {
-      this.refreshReview(job);
-      // Report actionable files immediately without ending the background waiter
-      // (or dropping its cancellation hook) while other files still execute.
-      const review =
-        !terminal.has(job.status) && this.pendingReview(job.projectId);
-      if (review)
-        return {
-          ...job,
-          status: 'review' as const,
-          progress: review.files,
-          result: review,
-          artifacts: review.artifacts,
-        };
-      return job;
+      if (terminal.has(job.status)) return job.status;
+      if (this.pendingReview(job.projectId)) return 'review';
+      const run = job.projectId && taskRunService()?.summary(job.projectId);
+      if (run && (run.status === 'paused' || run.status === 'pausing'))
+        return 'paused';
+      return job.status;
     }
     const item = getWorkItemById(id);
     if (!item) throw new Error('TASK_NOT_FOUND');
-    const { configSnapshot, ...result } = item;
-    const review = isPipelineWorkItem(item) && this.pendingReview(id);
+    if (isPipelineWorkItem(item) && this.pendingReview(id)) return 'review';
+    return desktopStatuses[item.status] || item.status;
+  }
+
+  private activity(item: WorkItem) {
+    if (!this.activitySnapshots.has(item))
+      this.activitySnapshots.set(
+        item,
+        item.pipelineFiles?.map((file) => ({
+          uuid: file.uuid,
+          activity: file.taskActivity,
+        })),
+      );
+    return this.activitySnapshots.get(item);
+  }
+
+  private artifacts(item: WorkItem) {
+    if (item.artifacts) return Promise.resolve(item.artifacts);
+    let artifacts = this.artifactSnapshots.get(item);
+    if (!artifacts) {
+      const { configSnapshot, ...result } = item;
+      artifacts = collectArtifacts(result);
+      this.artifactSnapshots.set(item, artifacts);
+    }
+    return artifacts;
+  }
+
+  private async task(id: string) {
+    const job = this.jobs.get(id);
+    const status = this.taskStatus(id);
+    const projectId = job ? job.projectId : id;
+    const item = projectId ? getWorkItemById(projectId) : null;
+    const review = status === 'review' && this.pendingReview(projectId);
+    if (review && projectId) {
+      const files =
+        item?.currentRunId && item.runRevision !== undefined
+          ? (item.pipelineFiles ?? [])
+          : projectRunFiles(taskRunService()!.get(projectId)!);
+      const artifacts = await collectArtifacts(files);
+      const result = {
+        projectId,
+        status: 'review',
+        files,
+        artifacts,
+        cancelled: false,
+      };
+      if (job) return { ...job, status, progress: files, result, artifacts };
+      if (item) {
+        return {
+          id,
+          operation: item.type,
+          status,
+          createdAt: item.createdAt,
+          updatedAt: item.updatedAt,
+          progress: files,
+          artifacts,
+          result: this.desktopResult(item),
+          actions: ['running', 'waiting'].includes(item.status)
+            ? ['cancel', 'pause', 'resume']
+            : [],
+        };
+      }
+    }
+    if (job) {
+      if (terminal.has(status) || !item?.pipelineFiles)
+        return { ...job, status };
+      return { ...job, status, progress: this.activity(item) };
+    }
+    if (!item) throw new Error('TASK_NOT_FOUND');
     return {
       id,
       operation: item.type,
-      status: review
-        ? 'review'
-        : (
-            { waiting: 'queued', done: 'completed', error: 'failed' } as Record<
-              string,
-              string
-            >
-          )[item.status] || item.status,
+      status,
       createdAt: item.createdAt,
       updatedAt: item.updatedAt,
-      progress: review
-        ? review.files
-        : item.pipelineFiles || item.downloadEntries,
-      artifacts: review
-        ? review.artifacts
-        : item.artifacts || collectArtifacts(result),
-      result,
+      progress: item.pipelineFiles || item.downloadEntries,
+      artifacts: await this.artifacts(item),
+      result: this.desktopResult(item),
       actions: ['running', 'waiting'].includes(item.status)
         ? isPipelineWorkItem(item)
           ? ['cancel', 'pause', 'resume']
@@ -243,25 +344,19 @@ export class AutomationService {
           : [],
     };
   }
-  private pendingReview(projectId?: string) {
-    const run = projectId ? taskRunService()?.get(projectId) : undefined;
-    if (!run || !hasPendingTaskReview(run)) return undefined;
-    const files = projectRunFiles(run);
-    return {
-      projectId: run.projectId,
-      status: 'review' as const,
-      files,
-      artifacts: collectArtifacts(files),
-      cancelled: false,
-    };
+
+  private desktopResult(item: WorkItem) {
+    const { configSnapshot, ...result } = item;
+    return result;
   }
-  async call(
-    name: string,
-    input: unknown,
-    options: AutomationCallOptions = {},
-  ) {
+
+  async call(name: string, input: unknown, options: ServiceCallOptions = {}) {
+    await this.jobs.ready;
+    options.signal?.throwIfAborted();
     const op = operationMap.get(name);
     if (!op) throw new Error('UNKNOWN_OPERATION');
+    if (!op.readOnly && isTaskDispatchSuspended())
+      throw new Error('APP_SHUTTING_DOWN');
     const args = op.schema.parse(input || {});
     if (op.long)
       return this.jobs.submit(name, args, (ctx) =>
@@ -269,13 +364,18 @@ export class AutomationService {
       );
     const event = createServiceEvent();
     try {
-      return redact(
-        await this.execute(op, args, {
+      const result = await this.execute(
+        op,
+        args,
+        {
           event,
-          signal: new AbortController().signal,
+          signal: options.signal ?? new AbortController().signal,
           setCancel: () => {},
-        }),
+        },
+        options,
       );
+      if (options.deferTaskRedaction && isTaskQuery(name)) return result;
+      return redact(result);
     } finally {
       event.sender.emit('destroyed');
     }
@@ -392,51 +492,47 @@ export class AutomationService {
     }
     for (const file of files) fs.mkdirSync(file.directory, { recursive: true });
     const job = this.jobs.get(projectId)!;
-    job.projectId = projectId;
-    this.jobs.save(job);
-    ctx.setCancel(() => sendHandler('cancelTask', ctx.event, projectId));
+    await this.jobs.save(job, { projectId });
     if (ctx.signal.aborted) throw new Error('TASK_CANCELLED');
-    unwrap(
-      enqueueTaskSubmission({
-        projectId,
-        requestId: a.requestId || projectId,
-        files,
-        formData: form,
-        name: a.name,
-      }),
-    );
+    const accepted = enqueueTaskSubmission({
+      projectId,
+      requestId: a.requestId || projectId,
+      files,
+      formData: form,
+      name: a.name,
+    });
+    ctx.setCancel(async () => {
+      if ((await accepted).success)
+        await sendHandler('cancelTask', ctx.event, projectId);
+    });
+    unwrap(await accepted);
     return this.waitProject(projectId, ctx);
   }
   private async waitProject(projectId: string, ctx: AutomationContext) {
     const executionSignal = getTaskProjectSignal(projectId);
-    while (isTaskProjectBusy(projectId)) {
-      const item = getWorkItemById(projectId);
-      const run = taskRunService()?.get(projectId);
-      if (run?.status === 'waiting_review') break;
-      const job = ctx.jobId && this.jobs.get(ctx.jobId);
-      if (job) {
-        if (run)
-          job.status =
-            run.status === 'paused' || run.status === 'pausing'
-              ? 'paused'
-              : 'running';
-        job.progress = redact(
-          item?.pipelineFiles?.map((f) => ({
-            uuid: f.uuid,
-            activity: f.taskActivity,
-          })),
-        );
-      }
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    }
-    const item = getWorkItemById(projectId);
-    if (!item) throw new Error('TASK_NOT_FOUND');
+    const item = await waitForTaskChange({
+      subscribe: (listener) => {
+        const unsubscribe = projectChanges.subscribe(projectId, listener);
+        executionSignal?.addEventListener('abort', listener, { once: true });
+        return () => {
+          unsubscribe();
+          executionSignal?.removeEventListener('abort', listener);
+        };
+      },
+      read: () => {
+        const current = getWorkItemById(projectId);
+        if (!current) throw new Error('TASK_NOT_FOUND');
+        const run = taskRunService()?.summary(projectId);
+        if (
+          run?.status !== 'waiting_review' &&
+          (isRunLocked(run) || isTaskProjectExecuting(projectId))
+        )
+          return;
+        return current;
+      },
+    });
     const job = ctx.jobId && this.jobs.get(ctx.jobId);
-    if (job)
-      job.progress = item.pipelineFiles?.map((f) => ({
-        uuid: f.uuid,
-        activity: f.taskActivity,
-      }));
+    if (job) job.progress = this.activity(item);
     const cancelled =
       item.runStatus === 'cancelled' ||
       ctx.signal.aborted ||
@@ -458,7 +554,7 @@ export class AutomationService {
           ? 'review'
           : 'completed',
       files: item.pipelineFiles,
-      artifacts: collectArtifacts(item.pipelineFiles),
+      artifacts: await this.artifacts(item),
       cancelled,
     };
   }
@@ -492,29 +588,57 @@ export class AutomationService {
         ttsModels: getInstalledTtsModels(),
         ttsCatalog: TTS_MODELS,
       };
-    if (name === 'tasks.list')
-      return {
-        jobs: this.jobs
-          .list()
-          .slice(0, a.limit)
-          .map((j) => this.task(j.id)),
-        desktop: getWorkItems()
-          .slice(0, a.limit)
-          .map((item) => this.task(item.id)),
+    if (name === 'tasks.list') {
+      const jobs = this.jobs.list().slice(0, a.limit);
+      const desktop = getWorkItems().slice(0, a.limit);
+      const readList = async (items: { id: string }[]) => {
+        const result: Awaited<ReturnType<AutomationService['task']>>[] = [];
+        for (const item of items) {
+          ctx.signal.throwIfAborted();
+          if (!this.jobs.get(item.id) && !getWorkItemById(item.id)) continue;
+          result.push(await this.task(item.id));
+          if (result.length % 4 === 0) await yieldToMain();
+        }
+        return result;
       };
+      return { jobs: await readList(jobs), desktop: await readList(desktop) };
+    }
     if (name === 'tasks.get') return this.task(a.id);
     if (name === 'tasks.wait') {
-      const deadline = Date.now() + a.timeoutMs;
-      while (true) {
-        const task = this.task(a.id);
-        if (
-          terminal.has(task.status) ||
-          task.status === 'review' ||
-          Date.now() >= deadline
-        )
-          return task;
-        await new Promise((resolve) => setTimeout(resolve, 200));
-      }
+      await waitForTaskChange({
+        subscribe: (listener) => {
+          let projectId = this.jobs.get(a.id)?.projectId ?? a.id;
+          let unsubscribeProject = projectChanges.subscribe(
+            projectId,
+            listener,
+          );
+          const unsubscribeJob = this.jobs.changes.subscribe(a.id, () => {
+            const current = this.jobs.get(a.id)?.projectId ?? a.id;
+            if (projectId !== current) {
+              unsubscribeProject();
+              projectId = current;
+              unsubscribeProject = projectChanges.subscribe(
+                projectId,
+                listener,
+              );
+            }
+            listener();
+          });
+          return () => {
+            unsubscribeJob();
+            unsubscribeProject();
+          };
+        },
+        read: () => {
+          const status = this.taskStatus(a.id);
+          return terminal.has(status) || status === 'review'
+            ? status
+            : undefined;
+        },
+        timeout: { ms: a.timeoutMs, read: () => this.taskStatus(a.id) },
+        signal: ctx.signal,
+      });
+      return this.task(a.id);
     }
     if (name === 'tasks.cancel') {
       if (this.jobs.get(a.id)) return this.jobs.cancel(a.id);
@@ -545,8 +669,10 @@ export class AutomationService {
       );
       const job = this.jobs.get(a.id);
       if (job) {
-        job.status = name.endsWith('pause') ? 'paused' : 'running';
-        this.jobs.save(job);
+        if (this.jobs.isActive(job.id))
+          await this.jobs.save(job, {
+            status: name.endsWith('pause') ? 'paused' : 'running',
+          });
       }
       return {
         id: a.id,
@@ -554,7 +680,7 @@ export class AutomationService {
       };
     }
     if (name === 'tasks.retry') {
-      const replay = this.jobs.replay(name, a);
+      const replay = await this.jobs.replay(name, a);
       if (replay) return replay;
       const projectId = this.jobs.get(a.id)?.projectId || a.id;
       const item = getWorkItemById(projectId);
@@ -566,29 +692,28 @@ export class AutomationService {
         throw new Error('RETRY_NOT_NEEDED');
       return this.jobs.submit(name, a, async (retryCtx) => {
         const job = this.jobs.get(retryCtx.jobId!)!;
-        job.projectId = projectId;
-        this.jobs.save(job);
-        retryCtx.setCancel(() =>
-          sendHandler('cancelTask', retryCtx.event, projectId),
-        );
-        const run = taskRunService()?.get(projectId);
-        if (run && ['failed', 'interrupted'].includes(run.status)) {
-          await invokeHandler('taskRuns:command', retryCtx.event, {
-            projectId,
-            expectedRunId: run.runId,
-            requestId: a.requestId || randomUUID(),
-            command: 'retry',
-          });
-        } else
-          unwrap(
-            enqueueTaskSubmission({
-              projectId,
-              requestId: a.requestId || randomUUID(),
-              files: item.pipelineFiles,
-              resumeLegacy: !run,
-              formData: item.configSnapshot as any,
-            }),
-          );
+        await this.jobs.save(job, { projectId });
+        const run = taskRunService()?.summary(projectId);
+        const accepted =
+          run && ['failed', 'interrupted'].includes(run.status)
+            ? invokeHandler('taskRuns:command', retryCtx.event, {
+                projectId,
+                expectedRunId: run.runId,
+                requestId: a.requestId || randomUUID(),
+                command: 'retry',
+              })
+            : enqueueTaskSubmission({
+                projectId,
+                requestId: a.requestId || randomUUID(),
+                files: item.pipelineFiles,
+                resumeLegacy: !run,
+                formData: item.configSnapshot as any,
+              }).then(unwrap);
+        retryCtx.setCancel(async () => {
+          await accepted;
+          await sendHandler('cancelTask', retryCtx.event, projectId);
+        });
+        await accepted;
         return this.waitProject(projectId, retryCtx);
       });
     }
@@ -617,14 +742,7 @@ export class AutomationService {
       await settleTaskDataReclaim();
       return { deleted: true };
     }
-    if (name === 'pipeline.release') {
-      const result = await this.invoke(op.channel!, ctx, a);
-      this.jobs
-        .list()
-        .filter((j) => j.projectId === a.projectId)
-        .forEach((j) => this.refreshReview(j));
-      return result;
-    }
+    if (name === 'pipeline.release') return this.invoke(op.channel!, ctx, a);
     if (name === 'settings.get')
       return {
         settings: store.get('settings'),
@@ -856,8 +974,7 @@ export class AutomationService {
         }),
       );
       const job = this.jobs.get(ctx.jobId!)!;
-      job.projectId = item.id;
-      this.jobs.save(job);
+      await this.jobs.save(job, { projectId: item.id });
       while (true) {
         const current = getWorkItemById(item.id);
         if (!current) throw new Error('TASK_NOT_FOUND');

@@ -5,6 +5,8 @@ directories:
   output: dist
   buildResources: resources
 extraResources:
+  - from: extraResources/task-storage.cjs
+    to: task-storage.cjs
   - from: ./extraResources/diagnostics/
     to: ./extraResources/diagnostics/
     filter: ['*.cjs']

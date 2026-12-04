@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { _electron, expect } from '@playwright/test';
-import { waitForAppPage } from './app-page.mjs';
+import { waitForAppPage, reloadAppPage } from './app-page.mjs';
 
 const output = await fs.mkdtemp(
   path.join(os.tmpdir(), 'smartsub-draft-storage-e2e-'),
@@ -57,7 +57,7 @@ try {
   await app.evaluate(({ BrowserWindow, dialog }) => {
     for (const window of BrowserWindow.getAllWindows())
       window.webContents.closeDevTools();
-    dialog.showMessageBoxSync = () => 0;
+    dialog.showMessageBox = async () => ({ response: 0 });
   });
   await page.getByRole('button', { name: '跳过', exact: true }).click();
   await page.evaluate(async (source) => {
@@ -98,7 +98,7 @@ try {
   );
 
   await blockDisk();
-  await page.reload();
+  await reloadAppPage(page);
   await waitForAppPage(page);
   await enter();
   const loadError = page

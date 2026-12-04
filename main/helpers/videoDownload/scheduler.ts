@@ -646,7 +646,7 @@ async function runEntry(job: QueuedJob): Promise<void> {
         );
         succeeded = true;
         try {
-          handoffDownloadEntry(workItemId, entryId);
+          await handoffDownloadEntry(workItemId, entryId);
         } catch (error) {
           logMessage(`Download pipeline handoff deferred: ${error}`, 'error');
         }

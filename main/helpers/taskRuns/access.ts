@@ -87,7 +87,9 @@ export function requireTaskRunService(): TaskRunService {
 }
 export function assertLegacyTaskWriteAllowed(projectId: string): void {
   if (legacyBusy(projectId)) throw new Error('TASK_CONFIG_BUSY');
-  const run = taskRunService()?.get(projectId);
+  const service = taskRunService();
+  if (service?.isWriting(projectId)) throw new Error('TASK_CONFIG_BUSY');
+  const run = service?.summary(projectId);
   if (isRunLocked(run)) throw new Error('TASK_CONFIG_BUSY');
   if (run) throw new Error('TASK_RUN_READ_ONLY_USE_DRAFT');
 }

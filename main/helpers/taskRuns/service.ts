@@ -4,6 +4,7 @@ import {
   TASK_RUN_SCHEMA_VERSION,
   buildFileStagePlan,
   isRunLocked,
+  hasPendingTaskReview,
   type TaskRun,
   type TaskDraft,
   type AttemptToken,
@@ -14,6 +15,8 @@ import {
 } from '../../../types/taskRun';
 import type { TaskRunStore } from './store';
 import { assertTaskResultsSaved, assertTaskRunResultEditable } from './access';
+
+const TERMINAL_RUN_CACHE_LIMIT = 32;
 
 export function stableJson(value: any): string {
   if (Array.isArray(value))
@@ -56,30 +59,152 @@ export function createTaskRunService(
     onProgress?: (run: TaskRun) => void;
   } = {},
 ) {
+  const latestRuns = new Map<string, TaskRun>();
+  const recentTerminalRuns = new Set<string>();
+  const summaries = new Map<
+    string,
+    Pick<TaskRun, 'runId' | 'status' | 'createdAt' | 'revision'> & {
+      pendingReview: boolean;
+    }
+  >();
   const progressViews = new Map<string, TaskRun>();
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
   const notificationTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const writes = new Map<string, Promise<unknown>>();
+  let indexed = false;
+  let storageGeneration = store.generation();
+
+  function serialize<T>(
+    projectId: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const previous = writes.get(projectId);
+    const result = previous ? previous.then(operation, operation) : operation();
+    writes.set(projectId, result);
+    const done = () => {
+      if (writes.get(projectId) === result) writes.delete(projectId);
+    };
+    void result.then(done, done);
+    return result;
+  }
+
+  function remember(run: TaskRun) {
+    const id = run.projectId;
+    summaries.set(id, {
+      runId: run.runId,
+      status: run.status,
+      createdAt: run.createdAt,
+      revision: run.revision,
+      pendingReview: hasPendingTaskReview(run),
+    });
+    latestRuns.set(id, run);
+    recentTerminalRuns.delete(id);
+    if (!isRunLocked(run)) {
+      recentTerminalRuns.add(id);
+      if (recentTerminalRuns.size > TERMINAL_RUN_CACHE_LIMIT) {
+        const oldest = recentTerminalRuns.values().next().value!;
+        recentTerminalRuns.delete(oldest);
+        latestRuns.delete(oldest);
+      }
+    }
+  }
+
+  function summary(projectId: string) {
+    if (storageGeneration !== store.generation()) {
+      latestRuns.clear();
+      recentTerminalRuns.clear();
+      summaries.clear();
+      for (const id of progressViews.keys()) clearProgress(id);
+      indexed = false;
+      storageGeneration = store.generation();
+    }
+    if (!indexed && !summaries.has(projectId)) {
+      const stored = store.list(projectId)[0];
+      if (stored) remember(stored);
+    }
+    return summaries.get(projectId);
+  }
+
   function get(projectId: string, runId?: string) {
-    const pending = progressViews.get(projectId);
-    if (pending && (!runId || pending.runId === runId))
-      return structuredClone(pending);
-    return runId
-      ? store.read(projectId, runId)
-      : store.list(projectId)[0] || null;
+    const current = summary(projectId);
+    const selected = runId ?? current?.runId;
+    if (!selected) return null;
+    const run = progressViews.get(projectId) ?? latestRuns.get(projectId);
+    if (run?.runId === selected) return structuredClone(run);
+    const stored = store.read(projectId, selected);
+    if (stored && selected === current?.runId) {
+      remember(stored);
+      return structuredClone(stored);
+    }
+    return stored;
   }
-  function save(run: TaskRun) {
-    run.revision++;
+
+  function clearProgress(projectId: string) {
+    progressViews.delete(projectId);
+    clearTimeout(timers.get(projectId));
+    timers.delete(projectId);
+    clearTimeout(notificationTimers.get(projectId));
+    notificationTimers.delete(projectId);
+  }
+
+  async function save(run: TaskRun, notify = true) {
+    const beforeWrite = progressViews.get(run.projectId)?.revision ?? -1;
+    run.revision = Math.max(run.revision, beforeWrite) + 1;
     run.updatedAt = Date.now();
-    store.write(run);
-    progressViews.delete(run.projectId);
-    clearTimeout(timers.get(run.projectId));
-    timers.delete(run.projectId);
-    // A committed transition supersedes any queued, less recent progress view.
-    clearTimeout(notificationTimers.get(run.projectId));
-    notificationTimers.delete(run.projectId);
-    options.onChange?.(structuredClone(run));
-    return structuredClone(run);
+    await store.writeAsync(run);
+    remember(run);
+    const pending = progressViews.get(run.projectId);
+    clearProgress(run.projectId);
+
+    // Progress from another running file can arrive while this commit is on
+    // disk. Retain it only for attempts still owned by the committed run.
+    let view = run;
+    if (
+      pending &&
+      pending.runId === run.runId &&
+      pending.revision > beforeWrite
+    ) {
+      const liveFiles = new Map(
+        pending.files.map((file) => [file.fileId, file]),
+      );
+      let changed = false;
+      view = structuredClone(run);
+      for (const file of view.files) {
+        const live = liveFiles.get(file.fileId);
+        for (const stage of Object.values(file.stages)) {
+          const update = live?.stages[stage.id];
+          if (
+            stage.status !== 'running' ||
+            update?.attemptId !== stage.attemptId
+          )
+            continue;
+          if (update.sequence > stage.sequence) {
+            stage.sequence = update.sequence;
+            stage.progress = update.progress;
+            changed = true;
+          }
+          if (live.projection.taskActivity !== undefined) {
+            file.projection.taskActivity = live.projection.taskActivity;
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        view.revision = Math.max(view.revision, pending.revision);
+        publishProgress(view);
+      } else view = run;
+    }
+    if (notify) options.onChange?.(structuredClone(view));
+    return structuredClone(view);
   }
+
+  function saveProgress(projectId: string) {
+    return serialize(projectId, async () => {
+      const pending = progressViews.get(projectId);
+      if (pending) await save(structuredClone(pending), false);
+    });
+  }
+
   function publishProgress(run: TaskRun) {
     run.revision++;
     run.updatedAt = Date.now();
@@ -104,13 +229,9 @@ export function createTaskRunService(
       // Progress is advisory; stage results and commands still commit at once.
       const timer = setTimeout(() => {
         timers.delete(run.projectId);
-        const pending = progressViews.get(run.projectId);
-        if (!pending) return;
-        try {
-          save(pending);
-        } catch (error) {
+        void saveProgress(run.projectId).catch((error) => {
           console.error('Task progress flush failed', error);
-        }
+        });
       }, 2000);
       timer.unref?.();
       timers.set(run.projectId, timer);
@@ -171,9 +292,22 @@ export function createTaskRunService(
   }
   return {
     get,
-    list: store.list,
-    flushProgress() {
-      for (const run of [...progressViews.values()]) save(run);
+    summary,
+    list: store.listAsync,
+    getHistorical: store.readAsync,
+    isWriting: (projectId: string) => writes.has(projectId),
+    hasWrites: () => writes.size > 0,
+    forget(projectId: string) {
+      clearProgress(projectId);
+      latestRuns.delete(projectId);
+      recentTerminalRuns.delete(projectId);
+      summaries.delete(projectId);
+    },
+    async flushProgress() {
+      // A running engine can keep reporting advisory progress during quit.
+      // Flush the current work and one checkpoint without waiting for silence.
+      await Promise.all(writes.values());
+      await Promise.all([...progressViews.keys()].map(saveProgress));
     },
     importLegacyResult(input: {
       projectId: string;
@@ -182,49 +316,52 @@ export function createTaskRunService(
       createdAt: number;
       status: TaskRun['status'];
     }) {
-      if (store.list(input.projectId).length) return;
-      const run: TaskRun = {
-        schemaVersion: TASK_RUN_SCHEMA_VERSION,
-        projectId: input.projectId,
-        runId: `legacy-${randomUUID()}`,
-        requestId: `legacy:${input.projectId}`,
-        requestFingerprint: digestValue(input),
-        legacy: { configurationComplete: false },
-        config: structuredClone(input.config),
-        resolvedConfig: {},
-        status: input.status,
-        revision: 0,
-        createdAt: input.createdAt,
-        updatedAt: input.createdAt,
-        commands: {},
-        files: input.files.map((file) => ({
-          fileId: file.uuid,
-          input: structuredClone(file),
-          projection: structuredClone(file),
-          stages: Object.fromEntries(
-            buildFileStagePlan(file, input.config).map((id, index, ids) => [
-              id,
-              {
+      return serialize(input.projectId, async () => {
+        if (summary(input.projectId)) return;
+        const run: TaskRun = {
+          schemaVersion: TASK_RUN_SCHEMA_VERSION,
+          projectId: input.projectId,
+          runId: `legacy-${randomUUID()}`,
+          requestId: `legacy:${input.projectId}`,
+          requestFingerprint: digestValue(input),
+          legacy: { configurationComplete: false },
+          config: structuredClone(input.config),
+          resolvedConfig: {},
+          status: input.status,
+          revision: 0,
+          createdAt: input.createdAt,
+          updatedAt: input.createdAt,
+          commands: {},
+          files: input.files.map((file) => ({
+            fileId: file.uuid,
+            input: structuredClone(file),
+            projection: structuredClone(file),
+            stages: Object.fromEntries(
+              buildFileStagePlan(file, input.config).map((id, index, ids) => [
                 id,
-                version: 0,
-                dependencies: index ? [ids[index - 1]] : [],
-                status:
-                  (file as any)[id] === 'done'
-                    ? 'succeeded'
-                    : (file as any)[id] === 'error'
-                      ? 'failed'
-                      : 'pending',
-                sequence: 0,
-                progress: (file as any)[id] === 'done' ? 100 : 0,
-                artifacts: [],
-              },
-            ]),
-          ),
-        })),
-      };
-      // Legacy history is read-only and must never replace the live WorkItem projection.
-      store.write(run);
-      return structuredClone(run);
+                {
+                  id,
+                  version: 0,
+                  dependencies: index ? [ids[index - 1]] : [],
+                  status:
+                    (file as any)[id] === 'done'
+                      ? 'succeeded'
+                      : (file as any)[id] === 'error'
+                        ? 'failed'
+                        : 'pending',
+                  sequence: 0,
+                  progress: (file as any)[id] === 'done' ? 100 : 0,
+                  artifacts: [],
+                },
+              ]),
+            ),
+          })),
+        };
+        // Legacy history is read-only and must never replace the live WorkItem projection.
+        await store.writeAsync(run);
+        remember(run);
+        return structuredClone(run);
+      });
     },
     accept(input: {
       projectId: string;
@@ -235,61 +372,63 @@ export function createTaskRunService(
       files: IFiles[];
     }) {
       assertValidRunInput(input);
-      // Replay identity is the request, not today's mutable global defaults.
-      const fingerprint = digestValue({
-        config: input.config,
-        files: input.files,
-      });
-      const runs = store.list(input.projectId);
-      const previous = runs.find((run) => run.requestId === input.requestId);
-      if (previous) {
-        if (previous.requestFingerprint !== fingerprint)
-          throw new Error('TASK_REQUEST_CONFLICT');
-        return { runId: previous.runId, duplicate: true };
-      }
-      if (runs.some(isRunLocked)) throw new Error('TASK_RUN_BUSY');
-      const now = Math.max(Date.now(), (runs[0]?.createdAt || 0) + 1);
-      const run: TaskRun = {
-        schemaVersion: TASK_RUN_SCHEMA_VERSION,
-        projectId: input.projectId,
-        runId: randomUUID(),
-        name: input.name?.trim() || undefined,
-        previousRunId: runs[0]?.runId,
-        requestId: input.requestId,
-        requestFingerprint: fingerprint,
-        config: structuredClone(input.config),
-        resolvedConfig: structuredClone(input.resolvedConfig),
-        status: 'queued',
-        revision: 0,
-        createdAt: now,
-        updatedAt: now,
-        commands: {},
-        files: input.files.map((file) => {
-          const plan = buildFileStagePlan(file, input.config);
-          return {
-            fileId: file.uuid,
-            input: structuredClone(file),
-            projection: structuredClone(file),
-            stages: Object.fromEntries(
-              plan.map((id, i) => [
-                id,
-                {
+      return serialize(input.projectId, async () => {
+        // Replay identity is the request, not today's mutable global defaults.
+        const fingerprint = digestValue({
+          config: input.config,
+          files: input.files,
+        });
+        const runs = await store.listAsync(input.projectId);
+        const previous = runs.find((run) => run.requestId === input.requestId);
+        if (previous) {
+          if (previous.requestFingerprint !== fingerprint)
+            throw new Error('TASK_REQUEST_CONFLICT');
+          return { runId: previous.runId, duplicate: true };
+        }
+        if (runs.some(isRunLocked)) throw new Error('TASK_RUN_BUSY');
+        const now = Math.max(Date.now(), (runs[0]?.createdAt || 0) + 1);
+        const run: TaskRun = {
+          schemaVersion: TASK_RUN_SCHEMA_VERSION,
+          projectId: input.projectId,
+          runId: randomUUID(),
+          name: input.name?.trim() || undefined,
+          previousRunId: runs[0]?.runId,
+          requestId: input.requestId,
+          requestFingerprint: fingerprint,
+          config: structuredClone(input.config),
+          resolvedConfig: structuredClone(input.resolvedConfig),
+          status: 'queued',
+          revision: 0,
+          createdAt: now,
+          updatedAt: now,
+          commands: {},
+          files: input.files.map((file) => {
+            const plan = buildFileStagePlan(file, input.config);
+            return {
+              fileId: file.uuid,
+              input: structuredClone(file),
+              projection: structuredClone(file),
+              stages: Object.fromEntries(
+                plan.map((id, i) => [
                   id,
-                  // Version 2 retains rendered source SRT and provider filenames.
-                  version: id === 'exportSubtitle' ? 2 : 1,
-                  dependencies: i ? [plan[i - 1]] : [],
-                  status: 'pending',
-                  progress: 0,
-                  sequence: 0,
-                  artifacts: [],
-                },
-              ]),
-            ),
-          };
-        }),
-      };
-      save(run);
-      return { runId: run.runId, duplicate: false };
+                  {
+                    id,
+                    // Version 2 retains rendered source SRT and provider filenames.
+                    version: id === 'exportSubtitle' ? 2 : 1,
+                    dependencies: i ? [plan[i - 1]] : [],
+                    status: 'pending',
+                    progress: 0,
+                    sequence: 0,
+                    artifacts: [],
+                  },
+                ]),
+              ),
+            };
+          }),
+        };
+        await save(run);
+        return { runId: run.runId, duplicate: false };
+      });
     },
     getDraft: store.readDraft,
     saveDraft(input: {
@@ -297,20 +436,22 @@ export function createTaskRunService(
       expectedDraftRevision: number;
       config: Record<string, any>;
       files: IFiles[];
-    }): TaskDraft {
-      if (isRunLocked(get(input.projectId)))
-        throw new Error('TASK_CONFIG_BUSY');
-      const previous = store.readDraft(input.projectId);
-      if ((previous?.revision || 0) !== input.expectedDraftRevision)
-        throw new Error('TASK_DRAFT_CONFLICT');
-      const draft = structuredClone({
-        revision: input.expectedDraftRevision + 1,
-        basedOnRunId: get(input.projectId)?.runId,
-        config: input.config,
-        files: input.files,
+    }): Promise<TaskDraft> {
+      return serialize(input.projectId, async () => {
+        if (isRunLocked(summary(input.projectId)))
+          throw new Error('TASK_CONFIG_BUSY');
+        const previous = store.readDraft(input.projectId);
+        if ((previous?.revision || 0) !== input.expectedDraftRevision)
+          throw new Error('TASK_DRAFT_CONFLICT');
+        const draft = structuredClone({
+          revision: input.expectedDraftRevision + 1,
+          basedOnRunId: summary(input.projectId)?.runId,
+          config: input.config,
+          files: input.files,
+        });
+        store.writeDraft(input.projectId, draft);
+        return draft;
       });
-      store.writeDraft(input.projectId, draft);
-      return draft;
     },
     command(input: {
       projectId: string;
@@ -318,84 +459,96 @@ export function createTaskRunService(
       requestId: string;
       command: 'pause' | 'resume' | 'cancel' | 'retry';
     }) {
-      const run = get(input.projectId);
-      if (!run || run.runId !== input.expectedRunId)
-        throw new Error('TASK_RUN_CONFLICT');
-      if (run.legacy) throw new Error('TASK_HISTORY_READ_ONLY');
-      if (input.command === 'resume' || input.command === 'retry')
-        assertTaskResultsSaved(
-          run.files.map((file) => file.projection.proofreadDataFile),
-        );
-      const fingerprint = digestValue(input);
-      if (run.commands[input.requestId]) {
-        if (run.commands[input.requestId].fingerprint !== fingerprint)
-          throw new Error('TASK_REQUEST_CONFLICT');
-        return run;
-      }
-      if (input.command === 'pause') {
-        if (
-          !['queued', 'running', 'preparing', 'pausing', 'paused'].includes(
-            run.status,
+      return serialize(input.projectId, async () => {
+        const run = get(input.projectId);
+        if (!run || run.runId !== input.expectedRunId)
+          throw new Error('TASK_RUN_CONFLICT');
+        if (run.legacy) throw new Error('TASK_HISTORY_READ_ONLY');
+        if (input.command === 'resume' || input.command === 'retry')
+          assertTaskResultsSaved(
+            run.files.map((file) => file.projection.proofreadDataFile),
+          );
+        const fingerprint = digestValue(input);
+        if (run.commands[input.requestId]) {
+          if (run.commands[input.requestId].fingerprint !== fingerprint)
+            throw new Error('TASK_REQUEST_CONFLICT');
+          return run;
+        }
+        if (input.command === 'pause') {
+          if (
+            !['queued', 'running', 'preparing', 'pausing', 'paused'].includes(
+              run.status,
+            )
           )
-        )
-          throw new Error('TASK_COMMAND_INVALID');
-        run.status = active(run) ? 'pausing' : 'paused';
-      } else if (input.command === 'resume') {
-        if (run.status !== 'paused') throw new Error('TASK_COMMAND_INVALID');
-        run.status = 'queued';
-        aggregate(run);
-      } else if (input.command === 'retry') {
-        if (!['failed', 'interrupted'].includes(run.status))
-          throw new Error('TASK_COMMAND_INVALID');
-        for (const file of run.files)
-          for (const stage of Object.values(file.stages))
-            if (['failed', 'interrupted'].includes(stage.status)) {
-              stage.status = 'pending';
-              stage.attemptId = undefined;
-              stage.error = undefined;
-              stage.progress = 0;
-              stage.sequence = 0;
-            }
-        run.status = 'queued';
-      } else {
-        if (!isRunLocked(run)) throw new Error('TASK_COMMAND_INVALID');
-        run.status = active(run) ? 'cancelling' : 'cancelled';
-      }
-      run.commands[input.requestId] = { fingerprint };
-      return save(run);
+            throw new Error('TASK_COMMAND_INVALID');
+          run.status = active(run) ? 'pausing' : 'paused';
+        } else if (input.command === 'resume') {
+          if (run.status !== 'paused') throw new Error('TASK_COMMAND_INVALID');
+          run.status = 'queued';
+          aggregate(run);
+        } else if (input.command === 'retry') {
+          if (!['failed', 'interrupted'].includes(run.status))
+            throw new Error('TASK_COMMAND_INVALID');
+          for (const file of run.files)
+            for (const stage of Object.values(file.stages))
+              if (['failed', 'interrupted'].includes(stage.status)) {
+                stage.status = 'pending';
+                stage.attemptId = undefined;
+                stage.error = undefined;
+                stage.progress = 0;
+                stage.sequence = 0;
+              }
+          run.status = 'queued';
+        } else {
+          if (!isRunLocked(run)) throw new Error('TASK_COMMAND_INVALID');
+          run.status = active(run) ? 'cancelling' : 'cancelled';
+        }
+        run.commands[input.requestId] = { fingerprint };
+        return save(run);
+      });
     },
     beginStage(
       projectId: string,
       runId: string,
       fileId: string,
       stageId: StageId,
-    ): AttemptToken {
-      const run = get(projectId);
-      if (!run || run.runId !== runId) throw new Error('TASK_RUN_CONFLICT');
-      if (run.legacy) throw new Error('TASK_HISTORY_READ_ONLY');
-      if (['paused', 'pausing'].includes(run.status))
-        throw new Error('TASK_RUN_PAUSED');
-      if (
-        !['queued', 'running', 'preparing', 'waiting_review'].includes(
-          run.status,
+    ): Promise<AttemptToken> {
+      return serialize(projectId, async () => {
+        const run = get(projectId);
+        if (!run || run.runId !== runId) throw new Error('TASK_RUN_CONFLICT');
+        if (run.legacy) throw new Error('TASK_HISTORY_READ_ONLY');
+        if (['paused', 'pausing'].includes(run.status))
+          throw new Error('TASK_RUN_PAUSED');
+        if (
+          !['queued', 'running', 'preparing', 'waiting_review'].includes(
+            run.status,
+          )
         )
-      )
-        throw new Error('TASK_RUN_NOT_RUNNABLE');
-      const file = run.files.find((f) => f.fileId === fileId);
-      const stage = file?.stages[stageId];
-      if (
-        !stage ||
-        stage.status !== 'pending' ||
-        stage.dependencies.some((id) => file.stages[id]?.status !== 'succeeded')
-      )
-        throw new Error('TASK_STAGE_NOT_READY');
-      stage.status = 'running';
-      stage.attemptId = randomUUID();
-      stage.sequence = 0;
-      stage.progress = 0;
-      run.status = 'running';
-      save(run);
-      return { projectId, runId, fileId, stageId, attemptId: stage.attemptId };
+          throw new Error('TASK_RUN_NOT_RUNNABLE');
+        const file = run.files.find((f) => f.fileId === fileId);
+        const stage = file?.stages[stageId];
+        if (
+          !stage ||
+          stage.status !== 'pending' ||
+          stage.dependencies.some(
+            (id) => file.stages[id]?.status !== 'succeeded',
+          )
+        )
+          throw new Error('TASK_STAGE_NOT_READY');
+        stage.status = 'running';
+        stage.attemptId = randomUUID();
+        stage.sequence = 0;
+        stage.progress = 0;
+        run.status = 'running';
+        await save(run);
+        return {
+          projectId,
+          runId,
+          fileId,
+          stageId,
+          attemptId: stage.attemptId,
+        };
+      });
     },
     progress(input: AttemptToken & { sequence: number; progress: number }) {
       const found = owned(input, true);
@@ -432,49 +585,56 @@ export function createTaskRunService(
         inputIdentity?: TaskRun['files'][number]['inputIdentity'];
       },
     ) {
-      const found = owned(token);
-      if (!found) return false;
-      if (found.run.status === 'cancelling') {
-        found.stage.status = 'cancelled';
-      } else {
-        const { projection, inputDigest, inputIdentity, ...stageResult } =
-          result;
-        Object.assign(found.stage, structuredClone(stageResult), {
-          status: 'succeeded',
-          progress: 100,
-        });
-        const file = found.run.files.find(
-          (file) => file.fileId === token.fileId,
-        )!;
-        if (projection)
-          file.projection = structuredClone({
-            ...projection,
-            taskActivity: file.projection.taskActivity,
+      return serialize(token.projectId, async () => {
+        const found = owned(token);
+        if (!found) return false;
+        if (found.run.status === 'cancelling') {
+          found.stage.status = 'cancelled';
+        } else {
+          const { projection, inputDigest, inputIdentity, ...stageResult } =
+            result;
+          Object.assign(found.stage, structuredClone(stageResult), {
+            status: 'succeeded',
+            progress: 100,
           });
-        if (inputDigest) file.inputDigest = inputDigest;
-        if (inputIdentity) file.inputIdentity = inputIdentity;
-      }
-      aggregate(found.run);
-      save(found.run);
-      return true;
+          const file = found.run.files.find(
+            (file) => file.fileId === token.fileId,
+          )!;
+          if (projection)
+            file.projection = structuredClone({
+              ...projection,
+              taskActivity: file.projection.taskActivity,
+            });
+          if (inputDigest) file.inputDigest = inputDigest;
+          if (inputIdentity) file.inputIdentity = inputIdentity;
+        }
+        aggregate(found.run);
+        await save(found.run);
+        return true;
+      });
     },
     failStage(token: AttemptToken, error: string) {
-      const found = owned(token);
-      if (!found) return false;
-      found.stage.status =
-        found.run.status === 'cancelling' ? 'cancelled' : 'failed';
-      found.stage.error = error;
-      aggregate(found.run);
-      save(found.run);
-      return true;
+      return serialize(token.projectId, async () => {
+        const found = owned(token);
+        if (!found) return false;
+        found.stage.status =
+          found.run.status === 'cancelling' ? 'cancelled' : 'failed';
+        found.stage.error = error;
+        aggregate(found.run);
+        await save(found.run);
+        return true;
+      });
     },
     checkpoint(token: AttemptToken, projection: IFiles) {
-      const found = owned(token);
-      if (!found || found.run.status === 'cancelling') return false;
-      found.run.files.find((file) => file.fileId === token.fileId)!.projection =
-        structuredClone(projection);
-      save(found.run);
-      return true;
+      return serialize(token.projectId, async () => {
+        const found = owned(token);
+        if (!found || found.run.status === 'cancelling') return false;
+        found.run.files.find(
+          (file) => file.fileId === token.fileId,
+        )!.projection = structuredClone(projection);
+        await save(found.run);
+        return true;
+      });
     },
     recordProofreadEdit(input: {
       projectId: string;
@@ -483,29 +643,34 @@ export function createTaskRunService(
       digest: string;
       translationFailures: IFiles['translationFailures'];
     }) {
-      const run = get(input.projectId);
-      if (!run || run.runId !== input.runId)
-        throw new Error('TASK_RUN_CONFLICT');
-      const file = run.files.find((file) => file.fileId === input.fileId);
-      if (!file) throw new Error('TASK_FILE_NOT_FOUND');
-      assertTaskRunResultEditable(run, file);
-      file.projection.translationFailures = structuredClone(
-        input.translationFailures,
-      );
-      (file.projection as any).manualProofreadRevision = input.digest;
-      return save(run);
+      return serialize(input.projectId, async () => {
+        const run = get(input.projectId);
+        if (!run || run.runId !== input.runId)
+          throw new Error('TASK_RUN_CONFLICT');
+        const file = run.files.find((file) => file.fileId === input.fileId);
+        if (!file) throw new Error('TASK_FILE_NOT_FOUND');
+        assertTaskRunResultEditable(run, file);
+        file.projection.translationFailures = structuredClone(
+          input.translationFailures,
+        );
+        (file.projection as any).manualProofreadRevision = input.digest;
+        return save(run);
+      });
     },
     waitForReview(token: AttemptToken, projection: IFiles, revision: string) {
-      const found = owned(token);
-      if (!found) return false;
-      found.stage.status =
-        found.run.status === 'cancelling' ? 'cancelled' : 'waiting_review';
-      found.stage.approvalRevision = revision;
-      found.run.files.find((file) => file.fileId === token.fileId)!.projection =
-        structuredClone(projection);
-      aggregate(found.run);
-      save(found.run);
-      return true;
+      return serialize(token.projectId, async () => {
+        const found = owned(token);
+        if (!found) return false;
+        found.stage.status =
+          found.run.status === 'cancelling' ? 'cancelled' : 'waiting_review';
+        found.stage.approvalRevision = revision;
+        found.run.files.find(
+          (file) => file.fileId === token.fileId,
+        )!.projection = structuredClone(projection);
+        aggregate(found.run);
+        await save(found.run);
+        return true;
+      });
     },
     releaseReview(input: {
       projectId: string;
@@ -515,39 +680,55 @@ export function createTaskRunService(
       revision: string;
       projection: IFiles;
     }) {
-      const run = get(input.projectId);
-      if (
-        !run ||
-        run.runId !== input.runId ||
-        !isRunLocked(run) ||
-        ['cancelling', 'pausing', 'paused'].includes(run.status)
-      )
-        throw new Error('TASK_RUN_CONFLICT');
-      const file = run.files.find((file) => file.fileId === input.fileId);
-      const stage = file?.stages[input.stageId];
-      if (!stage || stage.status !== 'waiting_review')
-        throw new Error('TASK_REVIEW_NOT_READY');
-      if (stage.approvalRevision !== input.revision)
-        throw new Error('TASK_REVIEW_CONFLICT');
-      stage.status = 'succeeded';
-      stage.outcome = 'executed';
-      stage.progress = 100;
-      stage.fingerprint = digestValue({
-        revision: input.revision,
-        approval: input.projection,
+      return serialize(input.projectId, async () => {
+        const run = get(input.projectId);
+        if (
+          !run ||
+          run.runId !== input.runId ||
+          !isRunLocked(run) ||
+          ['cancelling', 'pausing', 'paused'].includes(run.status)
+        )
+          throw new Error('TASK_RUN_CONFLICT');
+        const file = run.files.find((file) => file.fileId === input.fileId);
+        const stage = file?.stages[input.stageId];
+        if (!stage || stage.status !== 'waiting_review')
+          throw new Error('TASK_REVIEW_NOT_READY');
+        if (stage.approvalRevision !== input.revision)
+          throw new Error('TASK_REVIEW_CONFLICT');
+        stage.status = 'succeeded';
+        stage.outcome = 'executed';
+        stage.progress = 100;
+        stage.fingerprint = digestValue({
+          revision: input.revision,
+          approval: input.projection,
+        });
+        file.projection = structuredClone(input.projection);
+        aggregate(run);
+        return save(run);
       });
-      file.projection = structuredClone(input.projection);
-      aggregate(run);
-      return save(run);
     },
-    recover() {
-      for (const run of store.all({ skipUnsupported: true })) {
+    async recover(runs = store.all({ skipUnsupported: true })) {
+      const latest = new Map<string, TaskRun>();
+      for (const run of runs) {
+        const current = latest.get(run.projectId);
+        if (
+          !current ||
+          current.createdAt < run.createdAt ||
+          (current.createdAt === run.createdAt &&
+            current.revision < run.revision)
+        )
+          latest.set(run.projectId, run);
+      }
+      for (const run of latest.values()) remember(run);
+      indexed = true;
+      for (const stored of runs) {
         if (
           !['preparing', 'queued', 'running', 'pausing', 'cancelling'].includes(
-            run.status,
+            stored.status,
           )
         )
           continue;
+        const run = structuredClone(stored);
         const cancelling = run.status === 'cancelling';
         for (const file of run.files)
           for (const stage of Object.values(file.stages))
@@ -560,8 +741,16 @@ export function createTaskRunService(
           : run.status === 'pausing'
             ? 'paused'
             : 'interrupted';
-        save(run);
+        if (latest.get(run.projectId)?.runId === run.runId) {
+          await save(run);
+          latest.set(run.projectId, run);
+        } else {
+          run.revision++;
+          run.updatedAt = Date.now();
+          await store.writeAsync(run);
+        }
       }
+      return [...latest.values()];
     },
   };
 }

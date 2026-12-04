@@ -135,7 +135,7 @@ export function setupVideoDownloadHandlers(mainWindow: BrowserWindow): void {
       logMessage(`videoDownload emit failed: ${error}`, 'warning');
     }
   });
-  recoverDownloadHandoffs();
+  void recoverDownloadHandoffs();
   ipcMain.handle(
     'videoDownload:preparePipeline',
     (_event, recipeId: string) => {
@@ -148,7 +148,7 @@ export function setupVideoDownloadHandlers(mainWindow: BrowserWindow): void {
   );
   ipcMain.handle(
     'videoDownload:retryPipeline',
-    (_event, { workItemId, entryId, cloudUploadConsent }) => {
+    async (_event, { workItemId, entryId, cloudUploadConsent }) => {
       if (cloudUploadConsent === true) {
         const item = getWorkItemById(workItemId);
         const config = item?.configSnapshot?.autoChain as
@@ -170,7 +170,7 @@ export function setupVideoDownloadHandlers(mainWindow: BrowserWindow): void {
           );
         }
       }
-      handoffDownloadEntry(workItemId, entryId);
+      await handoffDownloadEntry(workItemId, entryId);
       if (!mainWindow.isDestroyed())
         mainWindow.webContents.send('videoDownload:itemChanged', {
           workItemId,

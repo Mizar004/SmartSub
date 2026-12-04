@@ -6,6 +6,7 @@ import {
   throwIfSignalCancelled,
 } from '../../helpers/taskContext';
 import { logMessage } from '../../helpers/storeManager';
+import { withSdkRequestOptions } from '../sdkRequestOptions';
 import type { AsrTranscribeInput, AsrTranscribeResult } from './types';
 import {
   isVerboseUnsupportedError,
@@ -68,9 +69,9 @@ export async function transcribeWithOpenAiCompatible(
     if (withGranularities) {
       params.timestamp_granularities = ['segment', 'word'];
     }
-    return client.audio.transcriptions.create(params as never, {
-      signal: input.signal,
-    });
+    return withSdkRequestOptions({ signal: input.signal }, (options) =>
+      client.audio.transcriptions.create(params as never, options),
+    );
   };
 
   try {

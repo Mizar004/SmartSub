@@ -37,10 +37,17 @@ export function setupPipelineHandlers(mainWindow: BrowserWindow) {
       },
     ) => {
       const run = taskRunService()?.get(projectId);
-      if (expectedRunId && run?.runId !== expectedRunId) return { success: false, error: 'TASK_RUN_CONFLICT' };
-      if (run && approvalRevisions) for (const [fileId, revision] of Object.entries(approvalRevisions)) {
-        if (run.files.find(file => file.fileId === fileId)?.stages[gate === 'subtitle' ? 'subtitleReview' : 'dubbingReview']?.approvalRevision !== revision) return { success: false, error: 'TASK_REVIEW_CONFLICT' };
-      }
+      if (expectedRunId && run?.runId !== expectedRunId)
+        return { success: false, error: 'TASK_RUN_CONFLICT' };
+      if (run && approvalRevisions)
+        for (const [fileId, revision] of Object.entries(approvalRevisions)) {
+          if (
+            run.files.find((file) => file.fileId === fileId)?.stages[
+              gate === 'subtitle' ? 'subtitleReview' : 'dubbingReview'
+            ]?.approvalRevision !== revision
+          )
+            return { success: false, error: 'TASK_REVIEW_CONFLICT' };
+        }
       const releasedEditors: string[] = [];
       if (gate === 'dubbing') {
         const targets = filterReleasableFiles(
@@ -71,9 +78,9 @@ export function setupPipelineHandlers(mainWindow: BrowserWindow) {
       releasedEditors.forEach((id) =>
         dubbingSessionOwnership.release(id, event.sender.id, leaseId),
       );
-      let result: ReturnType<typeof releaseGate>;
+      let result: Awaited<ReturnType<typeof releaseGate>>;
       try {
-        result = releaseGate(projectId, gate, fileUuids);
+        result = await releaseGate(projectId, gate, fileUuids);
       } catch (error) {
         releasedEditors.forEach((id) =>
           dubbingSessionOwnership.acquire(id, event.sender.id, leaseId),

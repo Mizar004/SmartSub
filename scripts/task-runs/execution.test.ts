@@ -7,11 +7,11 @@ import { createTaskRunStore } from '../../main/helpers/taskRuns/store';
 import { createTaskRunService } from '../../main/helpers/taskRuns/service';
 import { executeFileRun } from '../../main/helpers/taskRuns/execution';
 import { assertTaskRunResultEditable } from '../../main/helpers/taskRuns/access';
-function setup(t: any, config: any = {}, count = 1) {
+async function setup(t: any, config: any = {}, count = 1) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'stage-execution-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const service = createTaskRunService(createTaskRunStore(root));
-  const { runId } = service.accept({
+  const { runId } = await service.accept({
     projectId: 'p',
     requestId: 'r',
     config: { taskType: 'generateOnly', ...config },
@@ -27,12 +27,12 @@ function setup(t: any, config: any = {}, count = 1) {
   return { service, runId, projectId: 'p', fileId: '0' };
 }
 test('pause commits the active stage then yields the file slot; resume does not repeat it', async (t) => {
-  const ctx = setup(t);
+  const ctx = await setup(t);
   const called: string[] = [];
   const execute = async ({ stage }: any) => {
     called.push(stage.id);
     if (stage.id === 'extractAudio')
-      ctx.service.command({
+      await ctx.service.command({
         projectId: 'p',
         expectedRunId: ctx.runId,
         requestId: 'pause',
@@ -43,7 +43,7 @@ test('pause commits the active stage then yields the file slot; resume does not 
   assert.equal(await executeFileRun({ ...ctx, execute }), 'paused');
   assert.deepEqual(called, ['prepareInput', 'extractAudio']);
   assert.equal(ctx.service.get('p')!.status, 'paused');
-  ctx.service.command({
+  await ctx.service.command({
     projectId: 'p',
     expectedRunId: ctx.runId,
     requestId: 'resume',
@@ -54,7 +54,7 @@ test('pause commits the active stage then yields the file slot; resume does not 
   assert.equal(ctx.service.get('p')!.status, 'succeeded');
 });
 test('one failed file does not prevent other queued files from completing; retry preserves successes', async (t) => {
-  const ctx = setup(t, {}, 2);
+  const ctx = await setup(t, {}, 2);
   let failed = false;
   let successfulStages = 0;
   const execute = async ({ file, stage }: any) => {
@@ -70,7 +70,7 @@ test('one failed file does not prevent other queued files from completing; retry
   await executeFileRun({ ...ctx, fileId: '1', execute });
   assert.equal(ctx.service.get('p')!.status, 'failed');
   const before = successfulStages;
-  ctx.service.command({
+  await ctx.service.command({
     projectId: 'p',
     expectedRunId: ctx.runId,
     requestId: 'retry',
@@ -82,14 +82,14 @@ test('one failed file does not prevent other queued files from completing; retry
   assert.equal(ctx.service.get('p')!.status, 'succeeded');
 });
 test('manual review releases the worker but keeps the run locked and binds approval revision', async (t) => {
-  const ctx = setup(t, { dub: {}, gates: { subtitle: 'manual' } });
+  const ctx = await setup(t, { dub: {}, gates: { subtitle: 'manual' } });
   const execute = async ({ stage, file }: any) =>
     stage.id === 'subtitleReview'
       ? { reviewRevision: 'artifact-version', projection: file.projection }
       : { outcome: 'executed' as const, artifacts: [] };
   assert.equal(await executeFileRun({ ...ctx, execute }), 'waiting_review');
   assert.equal(ctx.service.get('p')!.status, 'waiting_review');
-  assert.throws(
+  await assert.rejects(
     () =>
       ctx.service.releaseReview({
         ...ctx,
@@ -99,7 +99,7 @@ test('manual review releases the worker but keeps the run locked and binds appro
       }),
     /TASK_REVIEW_CONFLICT/,
   );
-  ctx.service.releaseReview({
+  await ctx.service.releaseReview({
     ...ctx,
     stageId: 'subtitleReview',
     revision: 'artifact-version',
@@ -109,7 +109,7 @@ test('manual review releases the worker but keeps the run locked and binds appro
 });
 
 test('a file at review can save edits while other files are queued or running', async (t) => {
-  const ctx = setup(t, { dub: {}, gates: { subtitle: 'manual' } }, 2);
+  const ctx = await setup(t, { dub: {}, gates: { subtitle: 'manual' } }, 2);
   const execute = async ({ stage, file }: any) =>
     stage.id === 'subtitleReview'
       ? { reviewRevision: 'review-0', projection: file.projection }
@@ -124,19 +124,24 @@ test('a file at review can save edits while other files are queued or running', 
       translationFailures: [],
     });
   assert.equal(ctx.service.get('p')!.status, 'queued');
-  assert.doesNotThrow(() => edit());
-  const other = ctx.service.beginStage('p', ctx.runId, '1', 'prepareInput');
+  await assert.doesNotReject(() => edit());
+  const other = await ctx.service.beginStage(
+    'p',
+    ctx.runId,
+    '1',
+    'prepareInput',
+  );
   const run = ctx.service.get('p')!;
   assert.equal(run.status, 'running');
   assert.doesNotThrow(() => assertTaskRunResultEditable(run, run.files[0]));
-  assert.doesNotThrow(() => edit());
-  assert.throws(() => edit('1'), /TASK_RESULT_BUSY/);
+  await assert.doesNotReject(() => edit());
+  await assert.rejects(() => edit('1'), /TASK_RESULT_BUSY/);
   assert.throws(
     () => assertTaskRunResultEditable(run, run.files[1]),
     /TASK_RESULT_BUSY/,
   );
   assert.throws(() => assertTaskRunResultEditable(run), /TASK_RESULT_BUSY/);
-  assert.throws(
+  await assert.rejects(
     () =>
       ctx.service.saveDraft({
         projectId: 'p',
@@ -146,14 +151,14 @@ test('a file at review can save edits while other files are queued or running', 
       }),
     /TASK_CONFIG_BUSY/,
   );
-  ctx.service.releaseReview({
+  await ctx.service.releaseReview({
     ...ctx,
     stageId: 'subtitleReview',
     revision: 'review-0',
     projection: ctx.service.get('p')!.files[0].projection,
   });
-  assert.throws(() => edit(), /TASK_RESULT_BUSY/);
-  ctx.service.finishStage(other, { outcome: 'executed', artifacts: [] });
+  await assert.rejects(() => edit(), /TASK_RESULT_BUSY/);
+  await ctx.service.finishStage(other, { outcome: 'executed', artifacts: [] });
   await executeFileRun({ ...ctx, execute });
   assert.equal(
     ctx.service.get('p')!.files[0].stages.dubbing.status,
@@ -162,7 +167,11 @@ test('a file at review can save edits while other files are queued or running', 
 });
 
 test('dubbing review completes before track construction so saved edits reach final audio', async (t) => {
-  const ctx = setup(t, { dub: {}, compose: {}, gates: { dubbing: 'manual' } });
+  const ctx = await setup(t, {
+    dub: {},
+    compose: {},
+    gates: { dubbing: 'manual' },
+  });
   const calls: string[] = [];
   let voice = 'automatic';
   const execute = async ({ stage, file }: any) => {
@@ -175,7 +184,7 @@ test('dubbing review completes before track construction so saved edits reach fi
   assert.equal(await executeFileRun({ ...ctx, execute }), 'waiting_review');
   assert.equal(calls.includes('dubbingTrack'), false);
   voice = 'reviewed';
-  ctx.service.releaseReview({
+  await ctx.service.releaseReview({
     ...ctx,
     stageId: 'dubbingReview',
     revision: 'audio-cues',
@@ -187,7 +196,7 @@ test('dubbing review completes before track construction so saved edits reach fi
 });
 
 test('saved proofreading repairs are authoritative for same-run retry and remain absent from new runs', async (t) => {
-  const ctx = setup(t, { dub: {} });
+  const ctx = await setup(t, { dub: {} });
   const execute = async ({ stage, file }: any) => {
     if (stage.id === 'translateSubtitle')
       return {
@@ -204,8 +213,13 @@ test('saved proofreading repairs are authoritative for same-run retry and remain
   };
   // Simulate a saved failure snapshot before the failed downstream stage.
   const run = ctx.service.get('p')!;
-  const prepare = ctx.service.beginStage('p', ctx.runId, '0', 'prepareInput');
-  ctx.service.finishStage(prepare, {
+  const prepare = await ctx.service.beginStage(
+    'p',
+    ctx.runId,
+    '0',
+    'prepareInput',
+  );
+  await ctx.service.finishStage(prepare, {
     outcome: 'executed',
     artifacts: [],
     projection: {
@@ -214,14 +228,14 @@ test('saved proofreading repairs are authoritative for same-run retry and remain
     },
   });
   assert.equal(await executeFileRun({ ...ctx, execute }), 'failed');
-  ctx.service.recordProofreadEdit({
+  await ctx.service.recordProofreadEdit({
     projectId: 'p',
     runId: ctx.runId,
     fileId: '0',
     digest: 'saved-repair',
     translationFailures: [],
   });
-  ctx.service.command({
+  await ctx.service.command({
     projectId: 'p',
     expectedRunId: ctx.runId,
     requestId: 'retry-edit',
@@ -232,7 +246,7 @@ test('saved proofreading repairs are authoritative for same-run retry and remain
     ctx.service.get('p')!.files[0].projection.translationFailures,
     [],
   );
-  const next = ctx.service.accept({
+  const next = await ctx.service.accept({
     projectId: 'p',
     requestId: 'next',
     config: run.config,

@@ -4,7 +4,8 @@ import path from 'path';
 import { randomBytes, timingSafeEqual } from 'crypto';
 import { app, BrowserWindow } from 'electron';
 import { AutomationService } from './service';
-import { safeMessage, redact } from '../../automation/redact';
+import { safeMessage } from '../../automation/redact';
+import { writeTaskResponse } from './taskResponse';
 import { isTranscriptionBusy } from '../helpers/taskProcessor';
 import { isComposeBusy } from '../helpers/compose/composeQueue';
 import { isVideoDownloadBusy } from '../helpers/videoDownload/scheduler';
@@ -20,7 +21,7 @@ export async function startAutomationServer(service = new AutomationService()) {
   const server = http.createServer(async (req, res) => {
     const reply = (status: number, value: any) => {
       res.writeHead(status, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(redact(value)));
+      res.end(JSON.stringify(value));
     };
     const auth = Buffer.from(req.headers.authorization || '');
     const expected = Buffer.from(`Bearer ${token}`);
@@ -52,6 +53,9 @@ export async function startAutomationServer(service = new AutomationService()) {
       return;
     }
     pending++;
+    const controller = new AbortController();
+    const disconnect = () => controller.abort();
+    res.once('close', disconnect);
     try {
       let size = 0;
       const chunks: Buffer[] = [];
@@ -63,9 +67,24 @@ export async function startAutomationServer(service = new AutomationService()) {
       const { operation, args } = JSON.parse(
         Buffer.concat(chunks).toString('utf8'),
       );
-      const result = await service.call(operation, args);
-      reply(200, { ok: true, result: result ?? null });
+      const taskQuery =
+        operation === 'tasks.list' ||
+        operation === 'tasks.get' ||
+        operation === 'tasks.wait';
+      const result = await service.call(operation, args, {
+        signal: controller.signal,
+        deferTaskRedaction: taskQuery,
+      });
+      if (controller.signal.aborted) return;
+      const body = { ok: true, result: result ?? null };
+      if (taskQuery) await writeTaskResponse(res, body, controller.signal);
+      else reply(200, body);
     } catch (error) {
+      if (controller.signal.aborted) return;
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
       const message = safeMessage(
         error instanceof Error ? error.message : error,
       );
@@ -80,6 +99,7 @@ export async function startAutomationServer(service = new AutomationService()) {
         },
       });
     } finally {
+      res.off('close', disconnect);
       pending--;
       lastAccess = Date.now();
     }
@@ -117,12 +137,16 @@ export async function startAutomationServer(service = new AutomationService()) {
       app.quit();
   }, 30000);
   idle.unref();
-  app.once('will-quit', () => {
+  const stop = () => {
+    app.removeListener('will-quit', stop);
     clearInterval(idle);
     server.close();
+    server.closeAllConnections();
     try {
       if (JSON.parse(fs.readFileSync(endpointFile, 'utf8')).pid === process.pid)
         fs.unlinkSync(endpointFile);
     } catch {}
-  });
+  };
+  app.once('will-quit', stop);
+  return stop;
 }

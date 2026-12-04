@@ -6,18 +6,23 @@ export function redact(value: any): any {
   return Object.fromEntries(
     Object.entries(value).map(([key, entry]) => [
       key,
-      secret.test(key)
-        ? entry
-          ? '[REDACTED]'
-          : entry
-        : /(?:url|endpoint|proxy)$/i.test(key) && typeof entry === 'string'
-          ? redactUrlCredentials(entry)
-          : /(?:^error$|Error$|^errorMessage$)/.test(key)
-            ? redactDiagnostics(entry)
-            : redact(entry),
+      redactField(key, entry, redact),
     ]),
   );
 }
+export function redactField(
+  key: string,
+  entry: any,
+  recurse: (entry: any) => any,
+) {
+  if (secret.test(key)) return entry ? '[REDACTED]' : entry;
+  if (/(?:url|endpoint|proxy)$/i.test(key) && typeof entry === 'string')
+    return redactUrlCredentials(entry);
+  if (/(?:^error$|Error$|^errorMessage$)/.test(key))
+    return redactDiagnostics(entry);
+  return recurse(entry);
+}
+
 /** Only use string heuristics for diagnostics, never subtitle text or paths. */
 export function redactDiagnostics(value: any): any {
   if (typeof value === 'string') return safeMessage(value);

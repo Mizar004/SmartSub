@@ -1,4 +1,4 @@
-import { waitForAppPage, appOrigin } from './app-page.mjs';
+import { waitForAppPage, appOrigin, reloadAppPage } from './app-page.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -38,9 +38,9 @@ await waitForAppPage(page);
 await app.evaluate(({ BrowserWindow, dialog }) => {
   globalThis.nativeConfirmations = [];
   globalThis.nativeResponse = 1;
-  dialog.showMessageBoxSync = (...args) => {
+  dialog.showMessageBox = async (...args) => {
     globalThis.nativeConfirmations.push(args.at(-1).title);
-    return globalThis.nativeResponse;
+    return { response: globalThis.nativeResponse };
   };
   BrowserWindow.getAllWindows().forEach((window) =>
     window.webContents.closeDevTools(),
@@ -190,7 +190,11 @@ try {
   await app.evaluate(() => {
     globalThis.nativeResponse = 0;
   });
-  await page.reload();
+  await reloadAppPage(page);
+  assert.equal(
+    await app.evaluate(() => globalThis.nativeConfirmations.length),
+    nativeBefore + 4,
+  );
   await page.getByRole('button', { name: '校对', exact: true }).click();
   await page.getByRole('button', { name: '恢复草稿', exact: true }).click();
   await page.getByText(marker, { exact: true }).click();
@@ -257,8 +261,8 @@ try {
   throw error;
 } finally {
   if (process.platform !== 'win32') await fs.chmod(subtitleDirectory, 0o700);
-  await app.evaluate(({ dialog }) => {
-    dialog.showMessageBoxSync = () => 0;
+  await app.evaluate(() => {
+    globalThis.nativeResponse = 0;
   });
   await app.close();
 }

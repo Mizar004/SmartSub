@@ -11,6 +11,23 @@ import type { TranscriptionEngine } from '../../types/engine';
 import type { TranscriptionDiagnostics } from './missedSpeechWarning';
 import { runMissedSpeechCheck } from './missedSpeechStage';
 
+const activeTranscriptions = new Map<
+  symbol,
+  { engine: string; lastProgress: number }
+>();
+
+export function transcriptionEngineActivity() {
+  const now = Date.now();
+  const engines = new Map<string, { active: number; longestQuietMs: number }>();
+  for (const { engine, lastProgress } of activeTranscriptions.values()) {
+    const status = engines.get(engine) ?? { active: 0, longestQuietMs: 0 };
+    status.active++;
+    status.longestQuietMs = Math.max(status.longestQuietMs, now - lastProgress);
+    engines.set(engine, status);
+  }
+  return Object.fromEntries(engines);
+}
+
 async function transcribe(ctx: TranscribeContext): Promise<string> {
   // 引擎按任务携带的 transcriptionEngine 解析（缺省回退 builtin）。
   const adapter = getEngineAdapterForTask(
@@ -84,6 +101,12 @@ export async function routeTranscription(
     'checking',
   );
   const sender = ctx.event.sender;
+  const request = Symbol();
+  const progress = {
+    engine: getEngineAdapterForTask(ctx.formData).id,
+    lastProgress: Date.now(),
+  };
+  activeTranscriptions.set(request, progress);
   // Adapters can finish recognition before final diagnostics. Publish done only once.
   const event = {
     ...ctx.event,
@@ -96,6 +119,7 @@ export async function routeTranscription(
           args[0] = { ...args[0], extractSubtitle: 'loading' };
         }
         if (channel === 'taskProgressChange' && args[1] === 'extractSubtitle') {
+          progress.lastProgress = Date.now();
           args[2] = Math.min(99, args[2]);
         }
         sender.send(channel, ...args);
@@ -107,6 +131,7 @@ export async function routeTranscription(
       ...ctx,
       event,
       onActivity: (detail) => {
+        progress.lastProgress = Date.now();
         activity?.update(detail);
         ctx.onActivity?.(detail);
       },
@@ -123,5 +148,7 @@ export async function routeTranscription(
         : 'error',
     );
     throw error;
+  } finally {
+    activeTranscriptions.delete(request);
   }
 }

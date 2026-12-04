@@ -22,6 +22,7 @@ function harness(initial) {
   const runs = [];
   const events = [];
   let warmups = 0;
+  const timerDelays = [];
   const store = {
     get: (key) => structuredClone(disk[key]),
     set(key, value) {
@@ -92,7 +93,10 @@ function harness(initial) {
         structuredClone,
         AbortController,
         console,
-        setTimeout: () => ({ unref() {} }),
+        setTimeout: (_callback, delay) => {
+          timerDelays.push(delay);
+          return { unref() {} };
+        },
         clearTimeout() {},
         require(request) {
           if (stubs[request]) return stubs[request];
@@ -130,6 +134,7 @@ function harness(initial) {
     runs,
     events,
     warmups: () => warmups,
+    timerDelays,
     submit: (payload) => handlers.get('submitTask')({ sender }, payload),
     status: (id) => handlers.get('getTaskStatus')({}, id),
     disk: () => structuredClone(disk),
@@ -156,44 +161,48 @@ async function main() {
   const originalRequest = structuredClone(payload);
   const state = harness();
   state.fail(true);
-  assert.match(state.submit(payload).error, /ENOSPC/);
+  assert.match((await state.submit(payload)).error, /ENOSPC/);
   assert.equal(state.processor.getTranscriptionBusyCount(), 0);
   assert.equal(state.items.getWorkItemById('project'), null);
   state.fail(false);
-  const accepted = state.submit(payload);
+  const accepted = await state.submit(payload);
   assert.equal(accepted.success, true);
   assert.equal(accepted.duplicate, false);
   assert.equal(state.status('project'), 'running');
   assert.deepEqual(state.disk().workItems[0].configSnapshot, payload.formData);
   assert.deepEqual(state.disk().workItems[0].pipelineFiles, payload.files);
   const savedWrites = state.writes();
-  assert.equal(state.submit(payload).duplicate, true);
+  assert.equal((await state.submit(payload)).duplicate, true);
   assert.equal(state.writes(), savedWrites);
   assert.equal(state.processor.getTranscriptionBusyCount(), 1);
   assert.match(
-    state.submit({
-      ...payload,
-      formData: { ...payload.formData, model: 'large' },
-    }).error,
+    (
+      await state.submit({
+        ...payload,
+        formData: { ...payload.formData, model: 'large' },
+      })
+    ).error,
     /REQUEST_CONFLICT/,
   );
   assert.match(
-    state.submit({ ...payload, requestId: 'second' }).error,
+    (await state.submit({ ...payload, requestId: 'second' })).error,
     /FILES_BUSY/,
   );
   assert.match(
-    state.submit({
-      ...payload,
-      requestId: 'new-config',
-      files: [{ ...payload.files[0], uuid: 'second-file' }],
-      formData: { ...payload.formData, model: 'large' },
-    }).error,
+    (
+      await state.submit({
+        ...payload,
+        requestId: 'new-config',
+        files: [{ ...payload.files[0], uuid: 'second-file' }],
+        formData: { ...payload.formData, model: 'large' },
+      })
+    ).error,
     /CONFIG_BUSY/,
   );
   assert.equal(state.processor.getTranscriptionBusyCount(), 1);
   const resumed = harness(state.disk());
   assert.equal(
-    resumed.submit(payload).duplicate,
+    (await resumed.submit(payload)).duplicate,
     true,
     'lost reply retry after restart is not a new run',
   );
@@ -218,15 +227,15 @@ async function main() {
 
   const retry = { ...payload, requestId: 'retry' };
   state.fail(true);
-  assert.match(state.submit(retry).error, /ENOSPC/);
+  assert.match((await state.submit(retry)).error, /ENOSPC/);
   assert.equal(state.disk().workItems[0].configSnapshot.nested.value, 1);
   assert.equal(state.processor.getTranscriptionBusyCount(), 0);
   state.fail(false);
-  assert.equal(state.submit(retry).success, true);
+  assert.equal((await state.submit(retry)).success, true);
   await new Promise(setImmediate);
   assert.equal(state.processed.length, 2);
   assert.equal(
-    state.submit(originalRequest).duplicate,
+    (await state.submit(originalRequest)).duplicate,
     true,
     'older accepted requests stay idempotent after later runs',
   );
@@ -238,7 +247,7 @@ async function main() {
     { ...payload, files: [payload.files[0], payload.files[0]] },
     { ...payload, formData: { taskType: 'unknown' } },
   ])
-    assert.equal(state.submit(invalid).success, false);
+    assert.equal((await state.submit(invalid)).success, false);
 
   const pinned = harness();
   pinned.items.saveWorkItem(
@@ -258,7 +267,7 @@ async function main() {
     },
     { durable: true },
   );
-  assert.equal(pinned.submit(payload).success, true);
+  assert.equal((await pinned.submit(payload)).success, true);
   assert.equal(pinned.disk().workItems[0].configSnapshot.model, 'pinned-model');
   assert.equal(
     pinned.disk().workItems[0].pipelineFiles.length,
@@ -270,7 +279,7 @@ async function main() {
     projectId: 'other-project',
     requestId: 'other-request',
   };
-  assert.equal(pinned.submit(other).success, true);
+  assert.equal((await pinned.submit(other)).success, true);
   pinned.release();
   await new Promise(setImmediate);
   for (const id of ['project', 'other-project']) {
@@ -284,15 +293,17 @@ async function main() {
   }
   const official = harness();
   assert.equal(
-    official.submit({
-      ...originalRequest,
-      files: [
-        {
-          ...originalRequest.files[0],
-          providedSubtitlePath: '/tmp/official.en.srt',
-        },
-      ],
-    }).success,
+    (
+      await official.submit({
+        ...originalRequest,
+        files: [
+          {
+            ...originalRequest.files[0],
+            providedSubtitlePath: '/tmp/official.en.srt',
+          },
+        ],
+      })
+    ).success,
     true,
   );
   official.release();
@@ -321,7 +332,7 @@ async function main() {
     const run = harness();
     const request = styleRequest(formData);
     const before = structuredClone(request);
-    assert.equal(run.submit(request).success, true);
+    assert.equal((await run.submit(request)).success, true);
     run.release();
     await new Promise(setImmediate);
     assert.deepEqual(request, before, 'the caller request is never mutated');
@@ -368,11 +379,51 @@ async function main() {
     },
     { durable: true },
   );
-  assert.equal(legacy.submit(styleRequest({})).success, true);
+  assert.equal((await legacy.submit(styleRequest({}))).success, true);
   assert.equal(
     legacy.disk().workItems[0].configSnapshot.translateContent,
     'onlyTranslate',
     'a retried project pinned before the style existed is completed too',
+  );
+
+  const sustained = harness();
+  const files = Array.from({ length: 1000 }, (_, index) => ({
+    uuid: `queued-${index}`,
+    filePath: `/tmp/queued-${index}.srt`,
+    fileName: `queued-${index}`,
+  }));
+  assert.equal(
+    (
+      await sustained.submit({
+        ...originalRequest,
+        files,
+        formData: { taskType: 'generateOnly', maxConcurrentTasks: 1 },
+      })
+    ).success,
+    true,
+  );
+  assert.equal(sustained.processor.getTranscriptionBusyCount(), files.length);
+  for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+  assert.equal(
+    sustained.processed.length,
+    0,
+    'the active file is still blocked',
+  );
+  sustained.release();
+  for (
+    let i = 0;
+    i <= files.length && sustained.processor.getTranscriptionBusyCount();
+    i++
+  )
+    await new Promise(setImmediate);
+  assert.deepEqual(
+    sustained.processed.map((file) => file.uuid),
+    files.map((file) => file.uuid),
+  );
+  assert.equal(sustained.processor.getTranscriptionBusyCount(), 0);
+  assert.ok(
+    !sustained.timerDelays.some((delay) => delay === 100 || delay === 500),
+    'the dispatcher must not poll when jobs are active or holding queued files',
   );
   console.log(
     'Task submission: durable acceptance, rollback, replay, busy/config conflicts, snapshot isolation, restart, queue dispatch and output style passed.',

@@ -14,7 +14,7 @@ export interface StageExecutionContext {
   token: AttemptToken;
   signal?: AbortSignal;
   progress: (percent: number) => void;
-  checkpoint: (file: IFiles) => boolean;
+  checkpoint: (file: IFiles) => Promise<boolean>;
   activity: (activity: IFiles['taskActivity']) => void;
   afterSettlement?: (cleanup: () => Promise<void>) => void;
 }
@@ -26,6 +26,7 @@ export type FileExecutionResult =
   | 'completed'
   | 'failed'
   | 'paused'
+  | 'deferred'
   | 'cancelled'
   | 'waiting_review';
 
@@ -36,6 +37,7 @@ export async function executeFileRun(options: {
   runId: string;
   fileId: string;
   signal?: AbortSignal;
+  canStartStage?: () => boolean;
   execute: StageExecutor;
 }): Promise<FileExecutionResult> {
   const { service, projectId, runId, fileId, signal, execute } = options;
@@ -55,7 +57,17 @@ export async function executeFileRun(options: {
     if (!stage) return 'completed';
     if (stage.status === 'waiting_review') return 'waiting_review';
     if (stage.status !== 'pending') return 'failed';
-    const token = service.beginStage(projectId, runId, fileId, stage.id);
+    if (options.canStartStage && !options.canStartStage()) return 'deferred';
+    let token: AttemptToken;
+    try {
+      token = await service.beginStage(projectId, runId, fileId, stage.id);
+    } catch (error) {
+      const status = service.summary(projectId)?.status;
+      if (status === 'pausing' || status === 'paused') return 'paused';
+      if (signal?.aborted || status === 'cancelling' || status === 'cancelled')
+        return 'cancelled';
+      throw error;
+    }
     let sequence = 0;
     let cleanup: (() => Promise<void>) | undefined;
     try {
@@ -78,14 +90,20 @@ export async function executeFileRun(options: {
         },
       });
       if ('reviewRevision' in result) {
-        service.waitForReview(token, result.projection, result.reviewRevision);
-        return service.get(projectId)?.status === 'cancelled'
+        await service.waitForReview(
+          token,
+          result.projection,
+          result.reviewRevision,
+        );
+        return service.summary(projectId)?.status === 'cancelled'
           ? 'cancelled'
           : 'waiting_review';
       }
-      service.finishStage(token, result);
+      await service.finishStage(token, result);
     } catch (error) {
-      service.failStage(
+      if (signal?.aborted && options.canStartStage?.() === false)
+        return 'cancelled'; // Leave interrupted stages for startup recovery on quit.
+      await service.failStage(
         token,
         error instanceof Error ? error.message : String(error),
       );

@@ -1,3 +1,4 @@
+import { waitForAppPage, reloadAppPage } from './app-page.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -40,14 +41,19 @@ try {
       process.env.SMARTSUB_RENDERER_PORT || '8888',
       `--user-data-dir=${path.join(evidence, 'profile')}`,
     ],
-    env: { ...process.env, NODE_ENV: 'development' },
+    env: {
+      ...process.env,
+      NODE_ENV: process.argv.includes('--production')
+        ? 'production'
+        : 'development',
+    },
   });
   page = await app.firstWindow();
   page.on('dialog', (dialog) => {
     if (dialog.type() !== 'beforeunload') void dialog.dismiss().catch(() => {});
   });
   page.setDefaultTimeout(20000);
-  await page.waitForURL(/^http:\/\/localhost:\d+/);
+  await waitForAppPage(page);
   await app.evaluate(
     (electron, longMedia) => {
       const { BrowserWindow, dialog } = electron;
@@ -56,9 +62,9 @@ try {
       );
       globalThis.nativeResponse = 1;
       globalThis.nativeConfirmations = [];
-      dialog.showMessageBoxSync = (...args) => {
+      dialog.showMessageBox = async (...args) => {
         globalThis.nativeConfirmations.push(args.at(-1).title);
-        return globalThis.nativeResponse;
+        return { response: globalThis.nativeResponse };
       };
       dialog.showOpenDialog = async () => ({
         canceled: false,
@@ -166,7 +172,11 @@ try {
   await app.evaluate(() => {
     globalThis.nativeResponse = 0;
   });
-  await page.reload();
+  await reloadAppPage(page);
+  assert.equal(
+    await app.evaluate(() => globalThis.nativeConfirmations.length),
+    confirmations + 4,
+  );
   await page.getByRole('button', { name: '恢复草稿', exact: true }).click();
   await page.getByRole('button', { name: '高级设置', exact: true }).click();
   await expect(y()).toHaveValue('55');

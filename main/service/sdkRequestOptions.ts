@@ -26,3 +26,22 @@ export function toSdkRequestOptions(options?: TranslationRequestOptions): {
       : {}),
   };
 }
+
+/** OpenAI keeps a listener on the supplied signal for each request and retry. */
+export async function withSdkRequestOptions<T>(
+  options: TranslationRequestOptions | undefined,
+  request: (options: ReturnType<typeof toSdkRequestOptions>) => PromiseLike<T>,
+): Promise<T> {
+  const requestOptions = toSdkRequestOptions(options);
+  const parent = requestOptions.signal;
+  if (!parent) return request(requestOptions);
+  parent.throwIfAborted();
+  const controller = new AbortController();
+  const abort = () => controller.abort(parent.reason);
+  parent.addEventListener('abort', abort, { once: true });
+  try {
+    return await request({ ...requestOptions, signal: controller.signal });
+  } finally {
+    parent.removeEventListener('abort', abort);
+  }
+}

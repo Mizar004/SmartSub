@@ -694,7 +694,7 @@ export function setupIpcHandlers(mainWindow: BrowserWindow) {
                     path.resolve(proofreadDataFile),
               );
               if (!file) throw new Error('TASK_FILE_NOT_FOUND');
-              taskRunService()!.recordProofreadEdit({
+              await taskRunService()!.recordProofreadEdit({
                 projectId: item.id,
                 runId: run.runId,
                 fileId: file.fileId,

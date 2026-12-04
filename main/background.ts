@@ -22,11 +22,17 @@ if (process.env.NODE_ENV !== 'production') {
 }
 
 import path from 'path';
-import { app, dialog, protocol } from 'electron';
+import { app, BrowserWindow, dialog, protocol, utilityProcess } from 'electron';
 import serve from 'electron-serve';
 import { createWindow } from './helpers/create-window';
 import { setupIpcHandlers } from './helpers/ipcHandlers';
-import { setupTaskProcessor } from './helpers/taskProcessor';
+import {
+  setupTaskProcessor,
+  setTaskDispatchSuspended,
+  shutdownTranscription,
+} from './helpers/taskProcessor';
+import { configureJsonStorage } from './helpers/jsonStorage';
+import { startTaskDiagnostics } from './helpers/taskDiagnostics';
 import { setupSystemInfoManager } from './helpers/systemInfoManager';
 import { setupStoreHandlers, store, logMessage } from './helpers/storeManager';
 import { setupTaskManager } from './helpers/taskManager';
@@ -54,7 +60,7 @@ import {
   setupWindowCloseBehavior,
   markQuitting,
   getIsQuitting,
-  confirmUnsavedWindows,
+  confirmExit,
 } from './helpers/windowClose';
 import { setupRendererRecovery } from './helpers/rendererRecovery';
 import { setupParameterHandlers } from './helpers/ipcParameterHandlers';
@@ -144,47 +150,111 @@ app.on('second-instance', (_event, _argv, _cwd, data: any) => {
   }
 });
 
-let runtimeShutdownDone = false;
-app.on('before-quit', (event) => {
-  if (!runtimeShutdownDone && !confirmUnsavedWindows()) {
-    event.preventDefault();
-    return;
-  }
+let quitAttempt: Promise<void> | undefined;
+let automationService: AutomationService | undefined;
+let stopAutomation: (() => void) | undefined;
+
+async function withQuitDeadline<T>(
+  operation: Promise<T>,
+  ms: number,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
   try {
-    flushTaskRunProgress();
-    flushWorkItemStore();
-  } catch (error) {
-    event.preventDefault();
-    const zh = store.get('settings')?.language === 'zh';
-    dialog.showErrorBox(
-      zh ? '任务状态保存失败' : 'Task state could not be saved',
-      `${zh ? '退出已取消。请检查磁盘空间和目录权限后重试。' : 'Quit was cancelled. Check disk space and directory permissions, then retry.'}\n${String(error)}`,
+    return await Promise.race([
+      operation,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('TASK_SHUTDOWN_TIMEOUT')),
+          ms,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer!);
+  }
+}
+
+async function quitApplication() {
+  if (!(await confirmExit())) return;
+  setTaskDispatchSuspended(true);
+  const start = Date.now();
+  try {
+    await withQuitDeadline(
+      (async () => {
+        await Promise.all([
+          flushTaskRunProgress(),
+          automationService?.jobs.flush(),
+        ]);
+        await flushWorkItemStore();
+      })(),
+      2000,
     );
+  } catch (error) {
+    setTaskDispatchSuspended(false);
+    const zh = store.get('settings')?.language === 'zh';
+    const message: Electron.MessageBoxOptions = {
+      type: 'warning',
+      message: zh
+        ? '任务状态未能及时保存'
+        : 'Task state could not be saved in time',
+      detail: zh
+        ? '应用仍在运行。请检查任务存储目录、磁盘空间和权限，再重试退出。'
+        : 'The app is still running. Check the task storage location, disk space and permissions before retrying.',
+      buttons: zh ? ['返回应用', '重试退出'] : ['Return to app', 'Retry quit'],
+      defaultId: 0,
+      cancelId: 0,
+    };
+    logMessage(String(error), 'warning');
+    const parent =
+      BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+    const choice = await (parent
+      ? dialog.showMessageBox(parent, message)
+      : dialog.showMessageBox(message));
+    if (choice.response === 1) setImmediate(() => app.quit());
     return;
   }
-  // 真退出标记集中在 windowClose 模块，close 监听据此放行
   markQuitting();
-  // 退出过程中子进程被终止属于正常现象，崩溃监视器此后只记真正的崩溃
   markCrashMonitorShuttingDown();
-  if (!runtimeShutdownDone) {
-    event.preventDefault();
-    runtimeShutdownDone = true;
-    // 同步终止下载器子进程并清理 cookie 临时副本（否则子进程变孤儿继续下载）
+  try {
+    shutdownTranscription();
     shutdownVideoDownloads();
     shutdownToolboxProcesses();
     cancelProofreadWaveforms();
-    void shutdownPythonRuntime().finally(() => {
-      // 走到这里才算“正常退出”：之后进程被收尾崩溃的话，下次启动仍能看到证据
-      markCleanExit();
-      app.exit(0);
-    });
-  } else {
+    await withQuitDeadline(
+      shutdownPythonRuntime(),
+      Math.max(0, 5000 - (Date.now() - start)),
+    );
+  } catch (error) {
+    logMessage(String(error), 'warning');
+  } finally {
+    stopAutomation?.();
     markCleanExit();
+    app.exit(0);
   }
+}
+
+app.on('before-quit', (event) => {
+  event.preventDefault();
+  if (quitAttempt) return;
+  quitAttempt = quitApplication()
+    .catch((error) => {
+      setTaskDispatchSuspended(false);
+      console.error('SmartSub could not quit', error);
+    })
+    .finally(() => {
+      quitAttempt = undefined;
+    });
 });
 
 (async () => {
   await app.whenReady();
+  configureJsonStorage(
+    app.isPackaged
+      ? path.join(process.resourcesPath, 'task-storage.cjs')
+      : path.join(app.getAppPath(), 'extraResources/task-storage.cjs'),
+    utilityProcess.fork,
+  );
+  startTaskDiagnostics();
   try {
     await recoverTaskStorageMigration();
   } catch (error) {
@@ -338,8 +408,10 @@ app.on('before-quit', (event) => {
   setupTaskProcessor(mainWindow);
   setupEmbeddedSubtitleHandlers();
   setupSystemInfoManager(mainWindow);
-  initializeWorkItemStore();
-  initializeTaskRuns();
+  initializeWorkItemStore(
+    path.join(app.getPath('userData'), 'work-items.json'),
+  );
+  await initializeTaskRuns();
   setupTaskStorageHandlers();
   await cleanTaskStorage();
   setupWorkItemHandlers();
@@ -356,12 +428,14 @@ app.on('before-quit', (event) => {
   setMainWindowForAddon(mainWindow);
   registerEngineIpcHandlers();
   setMainWindowForEngine(mainWindow);
-  const automationService = new AutomationService();
+  const service = new AutomationService();
+  await service.initialize();
+  automationService = service;
   // Deleting a task also removes the receipts and outputs automation kept for it.
-  setAutomationReclaimer((scope) => automationService.reclaimWorkItems(scope));
-  setupAssistantHandlers(automationService);
+  setAutomationReclaimer((scope) => service.reclaimWorkItems(scope));
+  setupAssistantHandlers(service);
   setupMcpConfigHandlers();
-  await startAutomationServer(automationService);
+  stopAutomation = await startAutomationServer(service);
   if (desktopRequested) await showDesktop();
   app.on('activate', () => {
     desktopRequested = true;

@@ -50,7 +50,7 @@ export const runWorkItemStatus = (run: TaskRun): WorkItemStatus =>
       running: 'running',
     }) as const
   )[run.status];
-export function projectRun(run: TaskRun, durable = true) {
+export function projectRun(run: TaskRun) {
   const old = getWorkItemById(run.projectId);
   saveWorkItem(
     {
@@ -88,7 +88,7 @@ export function projectRun(run: TaskRun, durable = true) {
       ],
       pipelineFiles: projectRunFiles(run),
     },
-    { durable },
+    { durable: false },
   );
   for (const window of BrowserWindow.getAllWindows()) {
     if (!window.isDestroyed()) window.webContents.send('taskRunChange', run);
@@ -107,8 +107,8 @@ export function getRunStore() {
     ),
   ));
 }
-export function flushTaskRunProgress() {
-  singleton?.flushProgress();
+export async function flushTaskRunProgress() {
+  await singleton?.flushProgress();
 }
 export function getRunService() {
   return (singleton ??= createTaskRunService(getRunStore(), {
@@ -122,17 +122,26 @@ export function getRunService() {
         );
       }
     },
-    onProgress: (run) => projectRun(run, false),
+    onProgress: projectRun,
   }));
 }
-export function initializeTaskRuns() {
+export async function initializeTaskRuns() {
   getRunStore().reconcileRetirements(getWorkItems().map((item) => item.id));
   setTaskRunServiceResolver(getRunService);
   setManagedTaskAcceptance(acceptManagedTask);
   // Retirement only hides the data. Reclaiming it is driven by the work-item deletion
   // pipeline (taskDataReclaim), once the WorkItem and dubbing transactions have
   // committed; the startup collector remains the fallback for anything left behind.
-  setTaskRunDeletion((ids) => getRunStore().prepareRetirement(ids));
+  setTaskRunDeletion((ids) => {
+    const retirement = getRunStore().prepareRetirement(ids);
+    return {
+      rollback: retirement.rollback,
+      commit() {
+        retirement.commit();
+        for (const id of ids) getRunService().forget(id);
+      },
+    };
+  });
   setTaskRunEditGuard((input) => {
     const all = getRunStore().all();
     if (
@@ -177,15 +186,8 @@ export function initializeTaskRuns() {
       assertTaskRunResultEditable(run, file);
     }
   });
-  getRunService().recover();
-  const latest = new Map<string, TaskRun>();
-  for (const run of getRunStore().all({ skipUnsupported: true }))
-    if (
-      !latest.has(run.projectId) ||
-      latest.get(run.projectId)!.createdAt < run.createdAt
-    )
-      latest.set(run.projectId, run);
-  for (const run of latest.values()) if (!run.legacy) projectRun(run);
+  const latest = await getRunService().recover();
+  for (const run of latest) if (!run.legacy) projectRun(run);
 }
 /** An accepted input binding excludes all mutable legacy output/status fields. */
 export function taskInput(file: IFiles): IFiles {
@@ -204,11 +206,12 @@ export function taskInput(file: IFiles): IFiles {
       .map((key) => [key, (file as any)[key]]),
   ) as unknown as IFiles;
 }
-export function acceptManagedTask(
+export async function acceptManagedTask(
   input: TaskSubmission,
-):
+): Promise<
   | { result: Extract<TaskSubmissionResult, { success: true }>; run: TaskRun }
-  | undefined {
+  | undefined
+> {
   const existing = getWorkItemById(input.projectId);
   assertTaskResultsSaved(
     (existing?.pipelineFiles || []).map((file) => file.proofreadDataFile),
@@ -239,14 +242,16 @@ export function acceptManagedTask(
     resolvedConfig.settings,
     app.getPath('userData'),
   );
-  const oldIdentity = service.get(input.projectId)?.resolvedConfig
-    .modelIdentity;
+  const oldIdentity = previousRun?.resolvedConfig.modelIdentity;
   resolvedConfig.modelIdentity =
     !identity.files.length &&
     oldIdentity?.engine === identity.engine &&
     oldIdentity?.model === identity.model
       ? oldIdentity
       : identity;
+  const previousFiles = new Map(
+    previousRun?.files.map((file) => [file.fileId, file]),
+  );
   const submission = {
     projectId: input.projectId,
     requestId: input.requestId,
@@ -254,9 +259,7 @@ export function acceptManagedTask(
     config,
     resolvedConfig,
     files: input.files.map((file) => {
-      const original = previousRun?.files.find(
-        (old) => old.fileId === file.uuid,
-      );
+      const original = previousFiles.get(file.uuid);
       const binding = { ...file };
       for (const key of ['providedSubtitlePath', 'manuscriptPath'] as const) {
         if (original && binding[key] === original.projection[key])
@@ -277,7 +280,7 @@ export function acceptManagedTask(
         file.dubbingSessionId,
     )
   ) {
-    service.importLegacyResult({
+    await service.importLegacyResult({
       projectId: input.projectId,
       config: existing.configSnapshot || { taskType: existing.type },
       files: existing.pipelineFiles,
@@ -290,7 +293,7 @@ export function acceptManagedTask(
             : 'interrupted',
     });
   }
-  const receipt = service.accept(submission);
+  const receipt = await service.accept(submission);
   const run = service.get(input.projectId, receipt.runId)!;
   return {
     result: {

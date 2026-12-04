@@ -416,6 +416,7 @@ export async function runDubStage(
   event: any,
   file: IFiles,
   formData: IFormData & { translateProvider?: string },
+  checkpointSession?: () => Promise<void>,
 ): Promise<void> {
   const dub = formData.dub!;
   const isMediaInput = ![
@@ -463,6 +464,7 @@ export async function runDubStage(
     const previousSessionId = file.dubbingSessionId;
     file.dubbingSessionId = session.id;
     try {
+      if (checkpointSession) await checkpointSession();
       event.sender.send('taskFileChange', { ...file, [STAGE_KEY]: 'loading' });
       session.pendingTaskLink = false;
     } catch (error) {

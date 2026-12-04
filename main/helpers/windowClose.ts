@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain } from 'electron';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { store } from './store';
 import { getTranscriptionBusyCount } from './taskProcessor';
 import { decideCloseIntent, type CloseAction } from './windowCloseDecision';
@@ -11,30 +12,56 @@ let isQuitting = false;
 let closePromptOpen = false;
 const dirtyWindows = new Set<number>();
 
-export function confirmUnsavedWindows(): boolean {
-  return BrowserWindow.getAllWindows().every(
-    (win) => !dirtyWindows.has(win.webContents.id) || confirmUnsaved(win),
-  );
+let backgroundQuitConfirmed = false;
+let quitConfirmationOpen = false;
+
+export async function confirmExit(): Promise<boolean> {
+  quitConfirmationOpen = true;
+  try {
+    const windows = BrowserWindow.getAllWindows();
+    const parent =
+      BrowserWindow.getFocusedWindow() ??
+      windows.find((win) => win.isVisible());
+    const count = getTranscriptionBusyCount();
+    const alreadyConfirmed = backgroundQuitConfirmed;
+    backgroundQuitConfirmed = false;
+    if (
+      count &&
+      parent &&
+      !alreadyConfirmed &&
+      !(await confirmQuit(parent, count))
+    )
+      return false;
+    for (const win of windows)
+      if (
+        !win.isDestroyed() &&
+        dirtyWindows.has(win.webContents.id) &&
+        !(await confirmUnsaved(win))
+      )
+        return false;
+    return true;
+  } finally {
+    quitConfirmationOpen = false;
+  }
 }
 
-function confirmUnsaved(win: BrowserWindow): boolean {
+async function confirmUnsaved(win: BrowserWindow): Promise<boolean> {
   const zh = resolveLanguage() === 'zh';
-  return (
-    dialog.showMessageBoxSync(win, {
-      type: 'warning',
-      title: zh ? '未保存的修改' : 'Unsaved changes',
-      message: zh
-        ? '当前工作尚未保存。确定离开吗？'
-        : 'Your work has unsaved changes. Leave anyway?',
-      detail: zh
-        ? '未保存内容已尽可能保留为恢复草稿。'
-        : 'Unsaved work is retained as a recovery draft when storage is available.',
-      buttons: zh ? ['离开', '继续编辑'] : ['Leave', 'Keep editing'],
-      defaultId: 1,
-      cancelId: 1,
-      noLink: true,
-    }) === 0
-  );
+  const { response } = await dialog.showMessageBox(win, {
+    type: 'warning',
+    title: zh ? '未保存的修改' : 'Unsaved changes',
+    message: zh
+      ? '当前工作尚未保存。确定离开吗？'
+      : 'Your work has unsaved changes. Leave anyway?',
+    detail: zh
+      ? '未保存内容已尽可能保留为恢复草稿。'
+      : 'Unsaved work is retained as a recovery draft when storage is available.',
+    buttons: zh ? ['离开', '继续编辑'] : ['Leave', 'Keep editing'],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+  });
+  return response === 0;
 }
 
 export function getIsQuitting(): boolean {
@@ -92,9 +119,12 @@ function resolveCloseAction(): CloseAction {
 }
 
 /** 二次确认退出：返回 true=用户确认退出 */
-function confirmQuit(win: BrowserWindow, count: number): boolean {
+async function confirmQuit(
+  win: BrowserWindow,
+  count: number,
+): Promise<boolean> {
   const l = LABELS[resolveLanguage()];
-  const choice = dialog.showMessageBoxSync(win, {
+  const { response } = await dialog.showMessageBox(win, {
     type: 'warning',
     buttons: [l.quitConfirm, l.cancel],
     defaultId: 1,
@@ -104,7 +134,7 @@ function confirmQuit(win: BrowserWindow, count: number): boolean {
     detail: l.quitDetailBusy.replace('%d', String(count)),
     noLink: true,
   });
-  return choice === 0;
+  return response === 0;
 }
 
 /**
@@ -131,10 +161,12 @@ async function goBackground(win: BrowserWindow, count: number): Promise<void> {
     checkboxChecked: false,
     noLink: true,
   });
+  if (win.isDestroyed()) return;
   if (checkboxChecked) {
     store.set('settings', { ...settings, closeHintShown: true });
   }
   if (response === 1) {
+    backgroundQuitConfirmed = true;
     app.quit();
     return;
   }
@@ -142,7 +174,7 @@ async function goBackground(win: BrowserWindow, count: number): Promise<void> {
 }
 
 async function handleWindowClose(win: BrowserWindow): Promise<void> {
-  if (closePromptOpen) return;
+  if (closePromptOpen || quitConfirmationOpen) return;
   closePromptOpen = true;
   try {
     const count = getTranscriptionBusyCount();
@@ -151,13 +183,8 @@ async function handleWindowClose(win: BrowserWindow): Promise<void> {
       closeAction: resolveCloseAction(),
       busy: count > 0,
     });
-    if (intent === 'quit') {
-      app.quit();
-    } else if (intent === 'confirm-quit') {
-      if (confirmQuit(win, count)) app.quit();
-    } else {
-      await goBackground(win, count);
-    }
+    if (intent === 'background') await goBackground(win, count);
+    else app.quit();
   } finally {
     closePromptOpen = false;
   }
@@ -176,13 +203,39 @@ export function setupWindowCloseBehavior(mainWindow: BrowserWindow): void {
     dirtyWindows.delete(contentsId);
     ipcMain.removeListener('setUnsavedChanges', recordDirty);
   });
+  let reloadPromptOpen = false;
+  let allowReload = false;
+  mainWindow.webContents.on('did-navigate', () => {
+    allowReload = false;
+  });
   mainWindow.webContents.on('will-prevent-unload', (event) => {
-    if (confirmUnsaved(mainWindow)) event.preventDefault();
+    if (allowReload || isQuitting) {
+      allowReload = false;
+      event.preventDefault(); // Electron: override the renderer's unload veto.
+      return;
+    }
+    if (reloadPromptOpen || quitConfirmationOpen) return;
+    // A veto must be handled synchronously. Leave this attempt cancelled and
+    // retry the reload only once after confirmation.
+    reloadPromptOpen = true;
+    void confirmUnsaved(mainWindow)
+      .then(async (confirmed) => {
+        if (!confirmed) return;
+        await nextTurn(); // Let Chromium finish cancelling the original unload.
+        if (mainWindow.isDestroyed() || quitConfirmationOpen || isQuitting)
+          return;
+        allowReload = true;
+        mainWindow.webContents.reload();
+      })
+      .catch(console.error)
+      .finally(() => {
+        reloadPromptOpen = false;
+      });
   });
   mainWindow.on('close', (e) => {
     if (isQuitting) return; // 真退出进行中：放行
     e.preventDefault();
-    void handleWindowClose(mainWindow);
+    void handleWindowClose(mainWindow).catch(console.error);
   });
 
   // macOS：点击 Dock 图标恢复窗口

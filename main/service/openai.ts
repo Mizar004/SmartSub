@@ -10,7 +10,7 @@ import {
   throwIfSignalCancelled,
 } from '../helpers/taskContext';
 import type { TranslationRequestOptions } from '../translate/types';
-import { toSdkRequestOptions } from './sdkRequestOptions';
+import { withSdkRequestOptions } from './sdkRequestOptions';
 import {
   isStructuredOutputUnsupportedError,
   resolveStructuredOutputMode,
@@ -229,19 +229,21 @@ async function callWithJsonSchema(
     console.log('Using JSON Schema API with dynamic batch schema');
     await options?.beforeRequest?.();
     throwIfSignalCancelled(options?.signal);
-    const completion = (await openai.chat.completions.create(
-      {
-        ...baseParams,
-        response_format: {
-          type: 'json_schema',
-          json_schema: {
-            name: 'subtitle_translation',
-            strict: true,
-            schema: dynamicSchema,
+    const completion = (await withSdkRequestOptions(options, (request) =>
+      openai.chat.completions.create(
+        {
+          ...baseParams,
+          response_format: {
+            type: 'json_schema',
+            json_schema: {
+              name: 'subtitle_translation',
+              strict: true,
+              schema: dynamicSchema,
+            },
           },
         },
-      },
-      toSdkRequestOptions(options),
+        request,
+      ),
     )) as OpenAI.Chat.Completions.ChatCompletion;
     throwIfSignalCancelled(options?.signal);
     options?.onResponseMeta?.(extractOpenAIResponseMeta(completion));
@@ -251,15 +253,17 @@ async function callWithJsonSchema(
   console.log('Using JSON Schema API with zod schema');
   await options?.beforeRequest?.();
   throwIfSignalCancelled(options?.signal);
-  const completion = await openai.beta.chat.completions.parse(
-    {
-      ...baseParams,
-      response_format: zodResponseFormat(
-        TranslationResultSchema,
-        'translation',
-      ),
-    },
-    toSdkRequestOptions(options),
+  const completion = await withSdkRequestOptions(options, (request) =>
+    openai.beta.chat.completions.parse(
+      {
+        ...baseParams,
+        response_format: zodResponseFormat(
+          TranslationResultSchema,
+          'translation',
+        ),
+      },
+      request,
+    ),
   );
 
   console.log('JSON Schema completion:', completion?.choices);
@@ -292,9 +296,8 @@ async function callWithStandardAPI(
 
   await options?.beforeRequest?.();
   throwIfSignalCancelled(options?.signal);
-  const completion = (await openai.chat.completions.create(
-    requestParams,
-    toSdkRequestOptions(options),
+  const completion = (await withSdkRequestOptions(options, (request) =>
+    openai.chat.completions.create(requestParams, request),
   )) as OpenAI.Chat.Completions.ChatCompletion;
   console.log('Standard completion:', completion?.choices);
   throwIfSignalCancelled(options?.signal);

@@ -17,3 +17,11 @@ export function appOrigin(page) {
   const url = new URL(page.url());
   return `${url.protocol}//${url.host}`;
 }
+
+/** The native dialog cancels the first load and starts a new one on approval. */
+export async function reloadAppPage(page) {
+  await Promise.all([
+    page.waitForEvent('domcontentloaded'),
+    page.evaluate(() => setTimeout(() => location.reload(), 0)),
+  ]);
+}

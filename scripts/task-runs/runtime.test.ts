@@ -56,10 +56,10 @@ function harness(t: any, operations = fs) {
   return { root, store, changes, service };
 }
 
-test('accepted configuration is an independent durable snapshot, including effective settings', (t) => {
+test('accepted configuration is an independent durable snapshot, including effective settings', async (t) => {
   const { store, service } = harness(t);
   const payload = input();
-  const result = service.accept(payload);
+  const result = await service.accept(payload);
   payload.config.model = 'large';
   payload.resolvedConfig.settings.vadThreshold = 0.9;
   const loaded = store.read('project', result.runId)!;
@@ -70,23 +70,26 @@ test('accepted configuration is an independent durable snapshot, including effec
   assert.equal(service.get('project', result.runId)!.config.model, 'tiny');
 });
 
-test('accepted task name is durable metadata and request replays preserve it', (t) => {
+test('accepted task name is durable metadata and request replays preserve it', async (t) => {
   const { store, service } = harness(t);
-  const first = service.accept({ ...input(), name: '  Submitted title  ' });
+  const first = await service.accept({
+    ...input(),
+    name: '  Submitted title  ',
+  });
   assert.equal(store.read('project', first.runId)!.name, 'Submitted title');
-  service.accept({ ...input(), name: 'Changed replay title' });
+  await service.accept({ ...input(), name: 'Changed replay title' });
   assert.equal(service.get('project')!.name, 'Submitted title');
 });
 
-test('replayed requests return the original run; conflicting replays cannot start work', (t) => {
+test('replayed requests return the original run; conflicting replays cannot start work', async (t) => {
   const { store, service } = harness(t);
-  const first = service.accept(input());
+  const first = await service.accept(input());
   const other = createTaskRunService(store);
-  const replay = other.accept(input());
+  const replay = await other.accept(input());
   assert.equal(replay.runId, first.runId);
   assert.equal(replay.duplicate, true);
   assert.equal(store.list('project').length, 1);
-  assert.throws(
+  await assert.rejects(
     () =>
       other.accept({
         ...input(),
@@ -96,33 +99,33 @@ test('replayed requests return the original run; conflicting replays cannot star
   );
 });
 
-test('failed durable acceptance publishes no run and no change event', (t) => {
+test('failed durable acceptance publishes no run and no change event', async (t) => {
   const { service, changes } = harness(t, {
     ...fs,
     renameSync() {
       throw new Error('ENOSPC');
     },
   });
-  assert.throws(() => service.accept(input()), /ENOSPC/);
+  await assert.rejects(() => service.accept(input()), /ENOSPC/);
   assert.equal(service.get('project'), null);
   assert.equal(changes.length, 0);
 });
 
-test('a task owns at most one nonterminal run and cannot edit its draft while paused', (t) => {
+test('a task owns at most one nonterminal run and cannot edit its draft while paused', async (t) => {
   const { service } = harness(t);
-  const { runId } = service.accept(input());
-  assert.throws(
+  const { runId } = await service.accept(input());
+  await assert.rejects(
     () => service.accept({ ...input(), requestId: 'another' }),
     /TASK_RUN_BUSY/,
   );
-  service.command({
+  await service.command({
     projectId: 'project',
     expectedRunId: runId,
     requestId: 'pause',
     command: 'pause',
   });
   assert.equal(service.get('project')!.status, 'paused');
-  assert.throws(
+  await assert.rejects(
     () =>
       service.saveDraft({
         projectId: 'project',
@@ -134,24 +137,29 @@ test('a task owns at most one nonterminal run and cannot edit its draft while pa
   );
 });
 
-test('pause waits for the active stage and refuses the next stage until resumed', (t) => {
+test('pause waits for the active stage and refuses the next stage until resumed', async (t) => {
   const { service } = harness(t);
-  const { runId } = service.accept(input());
-  const attempt = service.beginStage('project', runId, 'file', 'prepareInput');
-  service.command({
+  const { runId } = await service.accept(input());
+  const attempt = await service.beginStage(
+    'project',
+    runId,
+    'file',
+    'prepareInput',
+  );
+  await service.command({
     projectId: 'project',
     expectedRunId: runId,
     requestId: 'pause',
     command: 'pause',
   });
   assert.equal(service.get('project')!.status, 'pausing');
-  service.finishStage(attempt, { outcome: 'executed', artifacts: [] });
+  await service.finishStage(attempt, { outcome: 'executed', artifacts: [] });
   assert.equal(service.get('project')!.status, 'paused');
-  assert.throws(
+  await assert.rejects(
     () => service.beginStage('project', runId, 'file', 'extractAudio'),
     /TASK_RUN_PAUSED/,
   );
-  service.command({
+  await service.command({
     projectId: 'project',
     expectedRunId: runId,
     requestId: 'resume',
@@ -159,34 +167,45 @@ test('pause waits for the active stage and refuses the next stage until resumed'
   });
   assert.equal(service.get('project')!.status, 'queued');
   assert.ok(
-    service.beginStage('project', runId, 'file', 'extractAudio').attemptId,
+    (await service.beginStage('project', runId, 'file', 'extractAudio'))
+      .attemptId,
   );
 });
 
-test('events from old attempts and out of order progress are ignored', (t) => {
+test('events from old attempts and out of order progress are ignored', async (t) => {
   const { service } = harness(t);
-  const { runId } = service.accept(input());
-  const first = service.beginStage('project', runId, 'file', 'prepareInput');
+  const { runId } = await service.accept(input());
+  const first = await service.beginStage(
+    'project',
+    runId,
+    'file',
+    'prepareInput',
+  );
   assert.equal(service.progress({ ...first, sequence: 2, progress: 40 }), true);
   assert.equal(
     service.progress({ ...first, sequence: 1, progress: 10 }),
     false,
   );
-  service.failStage(first, 'read failed');
-  service.command({
+  await service.failStage(first, 'read failed');
+  await service.command({
     projectId: 'project',
     expectedRunId: runId,
     requestId: 'retry',
     command: 'retry',
   });
-  const second = service.beginStage('project', runId, 'file', 'prepareInput');
+  const second = await service.beginStage(
+    'project',
+    runId,
+    'file',
+    'prepareInput',
+  );
   assert.notEqual(first.attemptId, second.attemptId);
   assert.equal(
     service.progress({ ...first, sequence: 99, progress: 100 }),
     false,
   );
   assert.equal(
-    service.finishStage(first, { outcome: 'executed', artifacts: [] }),
+    await service.finishStage(first, { outcome: 'executed', artifacts: [] }),
     false,
   );
   assert.equal(
@@ -195,46 +214,51 @@ test('events from old attempts and out of order progress are ignored', (t) => {
   );
 });
 
-test('cancel waits for the worker and a late success cannot commit a cancelled result', (t) => {
+test('cancel waits for the worker and a late success cannot commit a cancelled result', async (t) => {
   const { service } = harness(t);
-  const { runId } = service.accept(input());
-  const attempt = service.beginStage('project', runId, 'file', 'prepareInput');
-  service.command({
+  const { runId } = await service.accept(input());
+  const attempt = await service.beginStage(
+    'project',
+    runId,
+    'file',
+    'prepareInput',
+  );
+  await service.command({
     projectId: 'project',
     expectedRunId: runId,
     requestId: 'cancel',
     command: 'cancel',
   });
   assert.equal(service.get('project')!.status, 'cancelling');
-  assert.throws(
+  await assert.rejects(
     () => service.accept({ ...input(), requestId: 'new-run' }),
     /TASK_RUN_BUSY/,
   );
-  service.finishStage(attempt, { outcome: 'executed', artifacts: [] });
+  await service.finishStage(attempt, { outcome: 'executed', artifacts: [] });
   assert.equal(service.get('project')!.status, 'cancelled');
   assert.equal(
     service.get('project')!.files[0].stages.prepareInput.status,
     'cancelled',
   );
-  const next = service.accept({ ...input(), requestId: 'new-run' });
+  const next = await service.accept({ ...input(), requestId: 'new-run' });
   assert.notEqual(next.runId, runId);
   assert.equal(
-    service.finishStage(attempt, { outcome: 'executed', artifacts: [] }),
+    await service.finishStage(attempt, { outcome: 'executed', artifacts: [] }),
     false,
   );
   assert.equal(service.get('project')!.runId, next.runId);
 });
 
-test('draft revision rejects lost updates without overwriting history', (t) => {
+test('draft revision rejects lost updates without overwriting history', async (t) => {
   const { service } = harness(t);
-  const first = service.saveDraft({
+  const first = await service.saveDraft({
     projectId: 'project',
     expectedDraftRevision: 0,
     config: { model: 'tiny' },
     files: input().files,
   });
   assert.equal(first.revision, 1);
-  assert.throws(
+  await assert.rejects(
     () =>
       service.saveDraft({
         projectId: 'project',
@@ -247,16 +271,16 @@ test('draft revision rejects lost updates without overwriting history', (t) => {
   assert.equal(service.getDraft('project')!.config.model, 'tiny');
 });
 
-test('editable settings are associated with the result they follow, not the next submitted run', (t) => {
+test('editable settings are associated with the result they follow, not the next submitted run', async (t) => {
   const { service } = harness(t);
-  const first = service.accept(input());
-  service.command({
+  const first = await service.accept(input());
+  await service.command({
     projectId: 'project',
     expectedRunId: first.runId,
     requestId: 'cancel',
     command: 'cancel',
   });
-  const draft = service.saveDraft({
+  const draft = await service.saveDraft({
     projectId: 'project',
     expectedDraftRevision: 0,
     config: { ...input().config, model: 'large' },
@@ -264,7 +288,7 @@ test('editable settings are associated with the result they follow, not the next
   });
   assert.equal(draft.basedOnRunId, first.runId);
   assert.equal(service.get('project')!.config.model, 'tiny');
-  const next = service.accept({
+  const next = await service.accept({
     ...input(),
     requestId: 'next',
     config: draft.config,
@@ -272,19 +296,19 @@ test('editable settings are associated with the result they follow, not the next
   assert.notEqual(service.getDraft('project')!.basedOnRunId, next.runId);
 });
 
-test('restart interrupts active attempts while preserving paused and review runs', (t) => {
+test('restart interrupts active attempts while preserving paused and review runs', async (t) => {
   const { store, service } = harness(t);
-  const run = service.accept(input());
-  service.beginStage('project', run.runId, 'file', 'prepareInput');
-  const paused = service.accept({ ...input(), projectId: 'paused' });
-  service.command({
+  const run = await service.accept(input());
+  await service.beginStage('project', run.runId, 'file', 'prepareInput');
+  const paused = await service.accept({ ...input(), projectId: 'paused' });
+  await service.command({
     projectId: 'paused',
     expectedRunId: paused.runId,
     requestId: 'pause',
     command: 'pause',
   });
   const restarted = createTaskRunService(store);
-  restarted.recover();
+  await restarted.recover();
   assert.equal(restarted.get('project')!.status, 'interrupted');
   assert.equal(
     restarted.get('project')!.files[0].stages.prepareInput.status,
@@ -293,9 +317,9 @@ test('restart interrupts active attempts while preserving paused and review runs
   assert.equal(restarted.get('paused')!.status, 'paused');
 });
 
-test('unknown newer manifest versions are rejected without being rewritten', (t) => {
+test('unknown newer manifest versions are rejected without being rewritten', async (t) => {
   const { store, service } = harness(t);
-  const { runId } = service.accept(input());
+  const { runId } = await service.accept(input());
   const target = store.runPath('project', runId);
   const data = JSON.parse(fs.readFileSync(target, 'utf8'));
   data.schemaVersion = 999;
@@ -306,19 +330,19 @@ test('unknown newer manifest versions are rejected without being rewritten', (t)
     /TASK_RUN_VERSION_UNSUPPORTED/,
   );
   assert.equal(fs.readFileSync(target, 'utf8'), before);
-  assert.doesNotThrow(() => createTaskRunService(store).recover());
+  await assert.doesNotReject(() => createTaskRunService(store).recover());
   assert.equal(fs.readFileSync(target, 'utf8'), before);
 });
 
-test('proofread edits distinguish a stale run from read-only legacy results', (t) => {
+test('proofread edits distinguish a stale run from read-only legacy results', async (t) => {
   const { service } = harness(t);
-  const old = service.importLegacyResult({
+  const old = (await service.importLegacyResult({
     projectId: 'project',
     config: input().config,
     files: input().files,
     createdAt: 1,
     status: 'succeeded',
-  })!;
+  }))!;
   const edit = {
     projectId: 'project',
     runId: old.runId,
@@ -326,12 +350,15 @@ test('proofread edits distinguish a stale run from read-only legacy results', (t
     digest: 'edit',
     translationFailures: [],
   };
-  assert.throws(
+  await assert.rejects(
     () => service.recordProofreadEdit(edit),
     /TASK_HISTORY_READ_ONLY/,
   );
-  service.accept(input());
-  assert.throws(() => service.recordProofreadEdit(edit), /TASK_RUN_CONFLICT/);
+  await service.accept(input());
+  await assert.rejects(
+    () => service.recordProofreadEdit(edit),
+    /TASK_RUN_CONFLICT/,
+  );
   assert.equal(
     (service.get('project', old.runId)!.files[0].projection as any)
       .manualProofreadRevision,
@@ -339,9 +366,9 @@ test('proofread edits distinguish a stale run from read-only legacy results', (t
   );
 });
 
-test('legacy results retain historical locations without becoming trusted artifacts', (t) => {
+test('legacy results retain historical locations without becoming trusted artifacts', async (t) => {
   const { service, changes } = harness(t);
-  const legacy = service.importLegacyResult({
+  const legacy = (await service.importLegacyResult({
     projectId: 'project',
     config: input().config,
     files: [
@@ -354,13 +381,13 @@ test('legacy results retain historical locations without becoming trusted artifa
     ],
     createdAt: 1,
     status: 'succeeded',
-  })!;
+  }))!;
   assert.equal(
     changes.length,
     0,
     'import alone must not replace the live legacy task',
   );
-  assert.throws(
+  await assert.rejects(
     () =>
       service.command({
         projectId: 'project',
@@ -370,11 +397,11 @@ test('legacy results retain historical locations without becoming trusted artifa
       }),
     /TASK_HISTORY_READ_ONLY/,
   );
-  assert.throws(
+  await assert.rejects(
     () => service.beginStage('project', legacy.runId, 'file', 'prepareInput'),
     /TASK_HISTORY_READ_ONLY/,
   );
-  const accepted = service.accept(input());
+  const accepted = await service.accept(input());
   assert.equal(service.get('project')!.previousRunId, legacy.runId);
   assert.notEqual(accepted.runId, legacy.runId);
   const history = service.get('project', legacy.runId)!;
@@ -389,9 +416,9 @@ test('legacy results retain historical locations without becoming trusted artifa
   assert.deepEqual(history.files[0].stages.extractSubtitle.artifacts, []);
 });
 
-test('retirement prevents startup resurrection and rollback keeps references recoverable', (t) => {
+test('retirement prevents startup resurrection and rollback keeps references recoverable', async (t) => {
   const { store, service } = harness(t);
-  const accepted = service.accept(input());
+  const accepted = await service.accept(input());
   const retirement = store.prepareRetirement(['project']);
   assert.deepEqual(store.all(), []);
   assert.ok(store.read('project', accepted.runId));
@@ -413,22 +440,32 @@ test('retirement prevents startup resurrection and rollback keeps references rec
   );
 });
 
-test('late activity cannot update a newer attempt or overwrite its committed projection', (t) => {
+test('late activity cannot update a newer attempt or overwrite its committed projection', async (t) => {
   const { service } = harness(t);
-  const { runId } = service.accept(input());
-  const first = service.beginStage('project', runId, 'file', 'prepareInput');
-  service.failStage(first, 'failed');
-  service.command({
+  const { runId } = await service.accept(input());
+  const first = await service.beginStage(
+    'project',
+    runId,
+    'file',
+    'prepareInput',
+  );
+  await service.failStage(first, 'failed');
+  await service.command({
     projectId: 'project',
     expectedRunId: runId,
     requestId: 'retry',
     command: 'retry',
   });
-  const second = service.beginStage('project', runId, 'file', 'prepareInput');
+  const second = await service.beginStage(
+    'project',
+    runId,
+    'file',
+    'prepareInput',
+  );
   const activity = { phase: 'reading', startedAt: 1 } as any;
   assert.equal(service.activity(first, activity), false);
   assert.equal(service.activity(second, activity), true);
-  service.finishStage(second, {
+  await service.finishStage(second, {
     outcome: 'executed',
     artifacts: [],
     projection: input().files[0],
@@ -439,15 +476,20 @@ test('late activity cannot update a newer attempt or overwrite its committed pro
   );
 });
 
-test('same-run retry waits for manual repair persistence', (t) => {
+test('same-run retry waits for manual repair persistence', async (t) => {
   const { service } = harness(t);
-  const { runId } = service.accept(input());
-  const attempt = service.beginStage('project', runId, 'file', 'prepareInput');
-  service.checkpoint(attempt, {
+  const { runId } = await service.accept(input());
+  const attempt = await service.beginStage(
+    'project',
+    runId,
+    'file',
+    'prepareInput',
+  );
+  await service.checkpoint(attempt, {
     ...input().files[0],
     proofreadDataFile: '/edits/retry.json',
   });
-  service.failStage(attempt, 'failed');
+  await service.failStage(attempt, 'failed');
   const finish = beginTaskResultWrite('/edits/retry.json');
   const command = {
     projectId: 'project',
@@ -456,12 +498,12 @@ test('same-run retry waits for manual repair persistence', (t) => {
     command: 'retry' as const,
   };
   try {
-    assert.throws(
+    await assert.rejects(
       () => service.command(command),
       /TASK_RESULT_SAVE_IN_PROGRESS/,
     );
   } finally {
     finish();
   }
-  assert.equal(service.command(command).status, 'queued');
+  assert.equal((await service.command(command)).status, 'queued');
 });

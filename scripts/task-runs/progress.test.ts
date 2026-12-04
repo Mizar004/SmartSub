@@ -7,11 +7,13 @@ import { createTaskRunStore } from '../../main/helpers/taskRuns/store';
 import { createTaskRunService } from '../../main/helpers/taskRuns/service';
 import type { TaskRun } from '../../types/taskRun';
 
-function harness(t: any, count = 200) {
+async function harness(t: any, count = 200) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100_000 });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'smartsub-progress-'));
   const store = createTaskRunStore(root);
-  const writes = t.mock.method(store, 'write');
+  const writes = t.mock.method(store, 'writeAsync', async (run) =>
+    store.write(run),
+  );
   const progress: TaskRun[] = [];
   const changes: TaskRun[] = [];
   const service = createTaskRunService(store, {
@@ -22,7 +24,7 @@ function harness(t: any, count = 200) {
     t.mock.timers.reset();
     fs.rmSync(root, { recursive: true, force: true });
   });
-  const run = service.accept({
+  const run = await service.accept({
     projectId: 'project',
     requestId: 'request',
     config: { taskType: 'generateOnly' },
@@ -32,7 +34,7 @@ function harness(t: any, count = 200) {
       filePath: `/audio-${index}.wav`,
     })) as any,
   });
-  const token = service.beginStage(
+  const token = await service.beginStage(
     'project',
     run.runId,
     'file-0',
@@ -41,8 +43,8 @@ function harness(t: any, count = 200) {
   return { service, store, writes, progress, changes, token };
 }
 
-test('a large batch coalesces progress before cloning and publishing full snapshots', (t) => {
-  const { service, progress, token } = harness(t);
+test('a large batch coalesces progress before cloning and publishing full snapshots', async (t) => {
+  const { service, progress, token } = await harness(t);
   const clone = t.mock.method(globalThis, 'structuredClone');
   for (let sequence = 1; sequence <= 256; sequence++)
     service.progress({ ...token, sequence, progress: sequence / 3 });
@@ -63,9 +65,9 @@ test('a large batch coalesces progress before cloning and publishing full snapsh
   );
 });
 
-test('coalesced progress retains updates from concurrent files and activity', (t) => {
-  const { service, progress, token } = harness(t, 2);
-  const second = service.beginStage(
+test('coalesced progress retains updates from concurrent files and activity', async (t) => {
+  const { service, progress, token } = await harness(t, 2);
+  const second = await service.beginStage(
     'project',
     token.runId,
     'file-1',
@@ -84,10 +86,10 @@ test('coalesced progress retains updates from concurrent files and activity', (t
   );
 });
 
-test('stage commits supersede delayed progress and persist their final result immediately', (t) => {
-  const { service, store, progress, changes, token } = harness(t, 1);
+test('stage commits supersede delayed progress and persist their final result immediately', async (t) => {
+  const { service, store, progress, changes, token } = await harness(t, 1);
   service.progress({ ...token, sequence: 1, progress: 70 });
-  service.finishStage(token, { outcome: 'executed', artifacts: [] });
+  await service.finishStage(token, { outcome: 'executed', artifacts: [] });
   assert.equal(
     store.read('project', token.runId)!.files[0].stages.prepareInput.status,
     'succeeded',
@@ -102,20 +104,21 @@ test('stage commits supersede delayed progress and persist their final result im
   assert.equal(changes.at(-1)!.files[0].stages.prepareInput.progress, 100);
 });
 
-test('progress checkpoints avoid frequent synchronous writes and can be flushed on quit', (t) => {
-  const { service, store, writes, token } = harness(t, 1);
+test('progress checkpoints avoid frequent synchronous writes and can be flushed on quit', async (t) => {
+  const { service, store, writes, token } = await harness(t, 1);
   const initial = writes.mock.callCount();
   service.progress({ ...token, sequence: 1, progress: 35 });
   t.mock.timers.tick(1999);
   assert.equal(writes.mock.callCount(), initial);
   t.mock.timers.tick(1);
+  await service.flushProgress();
   assert.equal(writes.mock.callCount(), initial + 1);
   assert.equal(
     store.read('project', token.runId)!.files[0].stages.prepareInput.progress,
     35,
   );
   service.progress({ ...token, sequence: 2, progress: 55 });
-  service.flushProgress();
+  await service.flushProgress();
   assert.equal(
     store.read('project', token.runId)!.files[0].stages.prepareInput.progress,
     55,

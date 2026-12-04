@@ -34,7 +34,7 @@ try {
   await page.setViewportSize({ width: 1440, height: 900 });
   await app.evaluate(({ BrowserWindow, dialog }) => {
     BrowserWindow.getAllWindows().forEach((w) => w.webContents.closeDevTools());
-    dialog.showMessageBoxSync = () => 0;
+    dialog.showMessageBox = async () => ({ response: 0 });
   });
   page.on('pageerror', (e) => errors.push(String(e)));
   await page.getByRole('button', { name: '跳过', exact: true }).click();
@@ -158,7 +158,7 @@ try {
   page.on('pageerror', (e) => errors.push(String(e)));
   await app.evaluate(({ BrowserWindow, dialog }) => {
     BrowserWindow.getAllWindows().forEach((w) => w.webContents.closeDevTools());
-    dialog.showMessageBoxSync = () => 0;
+    dialog.showMessageBox = async () => ({ response: 0 });
   });
   await page.evaluate(
     async (taskId) =>
@@ -211,7 +211,7 @@ try {
   // A relaunched app must not leave the suite waiting on a native quit prompt.
   await app
     ?.evaluate(({ dialog }) => {
-      dialog.showMessageBoxSync = () => 0;
+      dialog.showMessageBox = async () => ({ response: 0 });
     })
     .catch(() => {});
   await app?.close();

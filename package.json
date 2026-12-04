@@ -191,6 +191,7 @@
     "test:automation:ai": "node scripts/automation-ai-acceptance.mjs",
     "test:automation": "npm run test:automation:regressions && node scripts/test-automation.mjs",
     "test:automation:desktop": "node scripts/test-automation-desktop.mjs",
+    "test:e2e:backend-responsiveness": "node scripts/e2e/backend-responsiveness.mjs",
     "docs:automation": "tsx scripts/generate-automation-reference.ts",
     "test:automation:regressions": "node scripts/test-automation-regressions.cjs && node scripts/test-mcp-config.cjs",
     "test:assistant": "tsx scripts/test-assistant.ts",

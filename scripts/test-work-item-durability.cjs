@@ -1,11 +1,15 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { randomUUID } = require('node:crypto');
 const ts = require('typescript');
 
-function harness(initial = { workItemsMigrationVersion: 1, workItems: [] }) {
+function harness(
+  initial = { workItemsMigrationVersion: 1, workItems: [] },
+  prepareStoredJson,
+) {
   let disk = structuredClone(initial);
   let failure = false;
   const writes = [];
@@ -14,6 +18,7 @@ function harness(initial = { workItemsMigrationVersion: 1, workItems: [] }) {
   const cache = new Map();
   const handlers = new Map();
   const store = {
+    has: (key) => Object.hasOwn(disk, key),
     get: (key) => structuredClone(disk[key]),
     set(key, value) {
       if (failure) throw new Error('ENOSPC: test disk is full');
@@ -64,6 +69,8 @@ function harness(initial = { workItemsMigrationVersion: 1, workItems: [] }) {
             return { getTaskContext: () => undefined };
           if (request === './store' || request === './storeManager')
             return { store };
+          if (request === './jsonStorage' && prepareStoredJson)
+            return { prepareStoredJson };
           if (request === 'uuid') return { v4: randomUUID };
           if (request.startsWith('.'))
             return load(path.resolve(path.dirname(filename), `${request}.ts`));
@@ -458,6 +465,58 @@ assert.equal(interrupted.taskActivity.status, 'interrupted');
 assert.equal(interrupted.taskActivity.sequence, 3);
 assert.equal(interrupted.taskActivity.units.length, 0);
 
-console.log(
-  'Work item durability: immediate persistence, error rollback, identity, deferred retry, quit flush and atomic migration passed.',
-);
+async function checkIndependentStorage() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'smartsub-work-items-'));
+  try {
+    let release;
+    const stalled = new Promise((resolve) => {
+      release = resolve;
+    });
+    const separate = harness(
+      { workItemsMigrationVersion: 1, workItems: [item] },
+      async (target, snapshot) => {
+        const temporary = target + '.test';
+        fs.writeFileSync(temporary, JSON.stringify(snapshot));
+        await stalled;
+        return temporary;
+      },
+    );
+    const target = path.join(root, 'work-items.json');
+    fs.mkdirSync(target);
+    assert.throws(
+      () => separate.items.initializeWorkItemStore(target),
+      /EISDIR|EPERM/,
+    );
+    assert.equal(
+      separate.disk().workItems[0].id,
+      item.id,
+      'failed migration keeps the legacy snapshot',
+    );
+    fs.rmdirSync(target);
+    separate.items.initializeWorkItemStore(target);
+    assert.equal(separate.disk().workItems, undefined);
+    assert.equal(JSON.parse(fs.readFileSync(target, 'utf8'))[0].id, item.id);
+    separate.items.saveWorkItem({ ...item, name: 'Old in-flight checkpoint' });
+    const flush = separate.items.flushWorkItemStore();
+    assert.equal(separate.items.deleteWorkItem(item.id), true);
+    release();
+    await flush;
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(target, 'utf8')),
+      [],
+      'late worker reply cannot resurrect a deleted item',
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+checkIndependentStorage()
+  .then(() => {
+    console.log(
+      'Work item durability: immediate persistence, error rollback, identity, deferred retry, quit flush, atomic migration and stale snapshots passed.',
+    );
+  })
+  .catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });

@@ -435,7 +435,7 @@ export function createDesktopStageExecutor(sender: any) {
         ctx.afterSettlement?.(async () => {
           liveWorkspaces.delete(workspace);
           await cleanupWorkspace(workspace, [
-            getRunStore().read(ctx.run.projectId, ctx.run.runId),
+            getRunService().get(ctx.run.projectId, ctx.run.runId),
           ]);
         });
         const file: any = {
@@ -468,18 +468,6 @@ export function createDesktopStageExecutor(sender: any) {
               }
               if (channel === 'taskFileChange') {
                 Object.assign(file, args[0]);
-                if (
-                  file.dubbingSessionId &&
-                  file.dubbingSessionId !== ctx.file.projection.dubbingSessionId
-                ) {
-                  if (
-                    !ctx.checkpoint({
-                      ...file,
-                      directory: ctx.file.input.directory,
-                    })
-                  )
-                    throw new Error('TASK_ATTEMPT_STALE');
-                }
                 return;
               }
               if (channel === 'taskActivityChange') return;
@@ -505,7 +493,10 @@ export function createDesktopStageExecutor(sender: any) {
           file: ctx.file,
           stageId,
           previous: ctx.run.previousRunId
-            ? getRunService().get(ctx.run.projectId, ctx.run.previousRunId)
+            ? await getRunService().getHistorical(
+                ctx.run.projectId,
+                ctx.run.previousRunId,
+              )
             : null,
           artifacts,
           signal: ctx.signal,
@@ -824,10 +815,27 @@ export function createDesktopStageExecutor(sender: any) {
           } else if (stageId === 'dubbing') {
             if (file.translationFailures?.length)
               throw new Error('TRANSLATION_INCOMPLETE_FOR_DUBBING');
-            await runDubStage(event, file, {
-              ...config,
-              __deferDubTrack: true,
-            } as any);
+            await runDubStage(
+              event,
+              file,
+              {
+                ...config,
+                __deferDubTrack: true,
+              } as any,
+              async () => {
+                if (
+                  file.dubbingSessionId === ctx.file.projection.dubbingSessionId
+                )
+                  return;
+                if (
+                  !(await ctx.checkpoint({
+                    ...file,
+                    directory: ctx.file.input.directory,
+                  }))
+                )
+                  throw new Error('TASK_ATTEMPT_STALE');
+              },
+            );
             await snapshotDubbing(file, workspace);
           } else if (stageId === 'dubbingTrack') {
             await rebuildDubTrackForFile(event, file, config);

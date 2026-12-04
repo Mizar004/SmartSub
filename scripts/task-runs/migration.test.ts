@@ -417,7 +417,7 @@ for (const reuseOnTarget of [false, true]) {
     const counts: Record<string, number> = {};
     let request = 0;
     async function execute(config: Record<string, any> = {}) {
-      const accepted = service.accept({
+      const accepted = await service.accept({
         projectId: 'cached',
         requestId: String(++request),
         files: [

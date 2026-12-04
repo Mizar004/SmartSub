@@ -13,6 +13,13 @@ export function subscribeJobProgress(
   operation: string,
   update: (channel: string, ...args: any[]) => void,
 ) {
+  if (
+    !mediaChannels[operation] &&
+    operation !== 'models.install' &&
+    operation !== 'compose.run'
+  ) {
+    return { trackModel: () => {}, dispose: () => {} };
+  }
   let modelKey: string | undefined;
   let composeId: string | undefined;
   const listener = (channel: string, ...args: any[]) => {

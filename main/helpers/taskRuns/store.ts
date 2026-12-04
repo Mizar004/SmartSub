@@ -9,12 +9,14 @@ import {
 import type { TaskRunLocations } from './locations';
 import { within } from './storageIO';
 import { assertTaskStorageWritable } from './maintenance';
+import { readStoredJson, writeStoredJson } from '../jsonStorage';
 
 export function createTaskRunStore(
   initialRoot: string,
   operations: typeof fs = fs,
   locations?: TaskRunLocations,
 ) {
+  let storageGeneration = 0;
   const root = () => locations?.root ?? initialRoot;
   const roots = () => locations?.roots() ?? [initialRoot];
   const projectHash = (id: string) =>
@@ -73,13 +75,25 @@ export function createTaskRunStore(
       locations?.pin(key, path.dirname(path.dirname(path.dirname(target))));
     return run;
   }
+  async function readAsync(projectId: string, runId: string) {
+    if (operations !== fs) return read(projectId, runId);
+    const key = keyFor(projectId, runId);
+    const target = runPath(projectId, runId);
+    const run = validate(await readStoredJson<TaskRun>(target));
+    if (!run && locations?.pinned(key))
+      throw new Error(`TASK_STORAGE_UNAVAILABLE: ${target}`);
+    if (run)
+      locations?.pin(key, path.dirname(path.dirname(path.dirname(target))));
+    return run;
+  }
   function projectDirectories(projectId: string) {
     return roots().map((base) => path.join(base, projectHash(projectId)));
   }
-  function list(projectId: string): TaskRun[] {
+  function listIds(projectId: string) {
+    const prefix = projectHash(projectId) + path.sep;
     const ids = new Set(
       (locations?.entries() ?? [])
-        .filter(([key]) => key.startsWith(projectHash(projectId) + path.sep))
+        .filter(([key]) => key.startsWith(prefix))
         .map(([key]) => path.basename(key)),
     );
     for (const directory of projectDirectories(projectId)) {
@@ -90,10 +104,23 @@ export function createTaskRunStore(
         if (entry.isDirectory() && /^[a-zA-Z0-9_-]+$/.test(entry.name))
           ids.add(entry.name);
     }
-    return [...ids]
+    return ids;
+  }
+  const newestFirst = (a: TaskRun, b: TaskRun) =>
+    b.createdAt - a.createdAt || b.revision - a.revision;
+  function list(projectId: string): TaskRun[] {
+    return [...listIds(projectId)]
       .map((id) => read(projectId, id))
       .filter((run): run is TaskRun => !!run)
-      .sort((a, b) => b.createdAt - a.createdAt || b.revision - a.revision);
+      .sort(newestFirst);
+  }
+  async function listAsync(projectId: string): Promise<TaskRun[]> {
+    const runs: TaskRun[] = [];
+    for (const id of listIds(projectId)) {
+      const run = await readAsync(projectId, id);
+      if (run) runs.push(run);
+    }
+    return runs.sort(newestFirst);
   }
   function projectDirectoriesAll() {
     const directories: string[] = [];
@@ -107,7 +134,44 @@ export function createTaskRunStore(
     }
     return directories;
   }
+  function writeTarget(run: TaskRun, checkPinned = true) {
+    assertTaskStorageWritable();
+    validate(run);
+    const target = runPath(run.projectId, run.runId);
+    const pinned = locations?.pinned(keyFor(run.projectId, run.runId));
+    if (pinned && checkPinned && !operations.existsSync(target))
+      throw new Error(`TASK_STORAGE_UNAVAILABLE: ${target}`);
+    if (!pinned && !operations.existsSync(target)) {
+      // A new run reactivates an explicitly retired project identity.
+      for (const directory of projectDirectories(run.projectId))
+        operations.rmSync(path.join(directory, 'retired.json'), {
+          force: true,
+        });
+    }
+    return { target, pinned };
+  }
+  function pinRun(run: TaskRun, target: string) {
+    locations?.pin(
+      keyFor(run.projectId, run.runId),
+      path.dirname(path.dirname(path.dirname(target))),
+    );
+  }
+  function write(run: TaskRun) {
+    const { target } = writeTarget(run);
+    writeJson(target, run);
+    pinRun(run, target);
+  }
+  async function writeAsync(run: TaskRun) {
+    if (operations !== fs) return write(run);
+    const { target, pinned } = writeTarget(run, false);
+    await writeStoredJson(target, run, Boolean(pinned));
+    pinRun(run, target);
+  }
   return {
+    generation: () => storageGeneration,
+    invalidateSnapshots: () => {
+      storageGeneration++;
+    },
     get root() {
       return root();
     },
@@ -119,28 +183,11 @@ export function createTaskRunStore(
     projectDirectoriesAll,
     runPath,
     list,
+    listAsync,
     read,
-    write(run: TaskRun) {
-      assertTaskStorageWritable();
-      validate(run);
-      const target = runPath(run.projectId, run.runId);
-      const pinned = locations?.pinned(keyFor(run.projectId, run.runId));
-      if (pinned && !operations.existsSync(target))
-        throw new Error(`TASK_STORAGE_UNAVAILABLE: ${target}`);
-      if (!operations.existsSync(target)) {
-        // Explicitly submitting the same project identity starts a live lineage.
-        // A retirement marker from its prior deletion must not hide the new run.
-        for (const directory of projectDirectories(run.projectId))
-          operations.rmSync(path.join(directory, 'retired.json'), {
-            force: true,
-          });
-      }
-      writeJson(target, run);
-      locations?.pin(
-        keyFor(run.projectId, run.runId),
-        path.dirname(path.dirname(path.dirname(target))),
-      );
-    },
+    readAsync,
+    write,
+    writeAsync,
     readDraft(projectId: string): TaskDraft | null {
       const drafts = projectDirectories(projectId)
         .map((dir) => readJson<TaskDraft>(path.join(dir, 'draft.json')))

@@ -260,8 +260,23 @@ function persistPipeline(
   );
 }
 
-/** Synchronous durable handoff; parallel download completions cannot interleave. */
-export function handoffDownloadEntry(itemId: string, entryId: string): void {
+const handoffs = new Map<string, Promise<void>>();
+
+export function handoffDownloadEntry(
+  itemId: string,
+  entryId: string,
+): Promise<void> {
+  const key = JSON.stringify([itemId, entryId]);
+  const pending = handoffs.get(key);
+  if (pending) return pending;
+  const handoff = acceptDownloadedEntry(itemId, entryId).finally(() =>
+    handoffs.delete(key),
+  );
+  handoffs.set(key, handoff);
+  return handoff;
+}
+
+async function acceptDownloadedEntry(itemId: string, entryId: string) {
   const item = getWorkItemById(itemId);
   const entry = item?.downloadEntries?.find(
     (candidate) => candidate.id === entryId,
@@ -316,7 +331,7 @@ export function handoffDownloadEntry(itemId: string, entryId: string): void {
       submission,
     });
     validateDispatch(submission, config);
-    const result = enqueueTaskSubmission(submission);
+    const result = await enqueueTaskSubmission(submission);
     if (!result.success)
       throw new Error(
         'error' in result
@@ -343,7 +358,7 @@ export function handoffDownloadEntry(itemId: string, entryId: string): void {
   }
 }
 
-export function recoverDownloadHandoffs(): void {
+export async function recoverDownloadHandoffs(): Promise<void> {
   for (const item of getWorkItems()) {
     if (item.type !== 'download' || !item.configSnapshot?.autoChain) continue;
     for (const entry of item.downloadEntries || []) {
@@ -352,7 +367,7 @@ export function recoverDownloadHandoffs(): void {
       // Recover interrupted acceptance only, not an explicit dependency failure.
       if (entry.pipeline?.status === 'error') continue;
       try {
-        handoffDownloadEntry(item.id, entry.id);
+        await handoffDownloadEntry(item.id, entry.id);
       } catch (error) {
         console.error('Download pipeline recovery deferred', error);
       }

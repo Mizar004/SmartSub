@@ -460,6 +460,7 @@ export function createTaskRunMigration(
         }
         for (const run of current.runs!)
           store.locations?.pin(run.key, run.root);
+        store.invalidateSnapshots();
         current.phase = 'cleanup';
         save();
         options.checkpoint?.('cleanup');

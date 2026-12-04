@@ -7,7 +7,7 @@ import {
   throwIfSignalCancelled,
 } from '../helpers/taskContext';
 import type { TranslationRequestOptions } from '../translate/types';
-import { toSdkRequestOptions } from './sdkRequestOptions';
+import { withSdkRequestOptions } from './sdkRequestOptions';
 import {
   isStructuredOutputUnsupportedError,
   resolveStructuredOutputMode,
@@ -143,9 +143,8 @@ export async function translateWithAzureOpenAI(
               return (async () => {
                 await options?.beforeRequest?.();
                 throwIfSignalCancelled(options?.signal);
-                return openai.chat.completions.create(
-                  requestParams,
-                  toSdkRequestOptions(options),
+                return withSdkRequestOptions(options, (request) =>
+                  openai.chat.completions.create(requestParams, request),
                 );
               })();
             },

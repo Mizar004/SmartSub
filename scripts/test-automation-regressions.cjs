@@ -50,6 +50,9 @@ const real = new Set(
     'main/helpers/pythonRuntime/downloader.ts',
     'main/helpers/taskDataReclaim.ts',
     'main/automation/reclaim.ts',
+    'main/automation/taskResponse.ts',
+    'main/helpers/taskChanges.ts',
+    'main/helpers/jsonStorage.ts',
     'main/helpers/taskRuns/cleanup.ts',
     'main/helpers/taskRuns/storageIO.ts',
   ].map(definition),
@@ -99,9 +102,11 @@ stub('main/helpers/workItemStore.ts', {
 });
 stub('main/helpers/taskProcessor.ts', {
   isTranscriptionBusy: () => false,
+  isTaskDispatchSuspended: () => false,
   isTaskProjectBusy: (id) => runs.has(id),
+  isTaskProjectExecuting: (id) => runs.has(id),
   getTaskProjectSignal: (id) => runs.get(id)?.signal,
-  enqueueTaskSubmission(input) {
+  async enqueueTaskSubmission(input) {
     const { projectId } = input;
     if (input.files?.length) {
       submissions.push(input);
@@ -336,9 +341,13 @@ async function deletedTasksTakeTheirAutomationDataAlong() {
     remaining.clear();
 
     // a job without a task of its own (speech synthesis, say) takes its outputs along too
-    const speech = service.jobs.submit('tts.synthesize', {}, async () => ({
-      ok: true,
-    }));
+    const speech = await service.jobs.submit(
+      'tts.synthesize',
+      {},
+      async () => ({
+        ok: true,
+      }),
+    );
     await service.jobs.wait(speech.id, 1000);
     const speechFolder = automation('outputs', speech.id);
     fs.mkdirSync(speechFolder, { recursive: true });
@@ -350,10 +359,14 @@ async function deletedTasksTakeTheirAutomationDataAlong() {
 
     // a job that has not finished keeps its receipt and outputs, even if its task is gone
     const gate = deferred();
-    const running = service.jobs.submit('pipeline.run', {}, async (ctx) => {
-      ctx.setCancel(() => gate.resolve({ cancelled: true }));
-      return gate.promise;
-    });
+    const running = await service.jobs.submit(
+      'pipeline.run',
+      {},
+      async (ctx) => {
+        ctx.setCancel(() => gate.resolve({ cancelled: true }));
+        return gate.promise;
+      },
+    );
     await until(() => running.status === 'running');
     const runningOutput = output(automation('outputs', running.id));
     try {
@@ -365,7 +378,7 @@ async function deletedTasksTakeTheirAutomationDataAlong() {
       assert.equal(fs.existsSync(runningOutput), true);
       assert.equal(fs.existsSync(receipt(running.id)), true);
       // and the store itself refuses to drop a job that is still running
-      assert.throws(() => service.jobs.discard(running.id), /TASK_BUSY/);
+      await assert.rejects(service.jobs.discard(running.id), /TASK_BUSY/);
       assert.equal(service.jobs.get(running.id)?.id, running.id);
     } finally {
       gate.resolve({ cancelled: true });
@@ -425,6 +438,15 @@ async function main() {
   };
   setTaskRunServiceResolver(() => ({
     get: (id) => (id === projectId ? reviewRun : null),
+    summary: (id) =>
+      id === projectId
+        ? {
+            ...reviewRun,
+            pendingReview: load(
+              definition('types/taskRun.ts'),
+            ).hasPendingTaskReview(reviewRun),
+          }
+        : null,
   }));
   items.set(projectId, {
     id: projectId,
@@ -435,13 +457,17 @@ async function main() {
   });
   const held = deferred();
   let cancelled = false;
-  const reviewJob = service.jobs.submit('pipeline.run', {}, async (ctx) => {
-    ctx.setCancel(() => {
-      cancelled = true;
-      held.resolve({ cancelled: true });
-    });
-    return held.promise;
-  });
+  const reviewJob = await service.jobs.submit(
+    'pipeline.run',
+    {},
+    async (ctx) => {
+      ctx.setCancel(() => {
+        cancelled = true;
+        held.resolve({ cancelled: true });
+      });
+      return held.promise;
+    },
+  );
   reviewJob.projectId = projectId;
   try {
     await until(() => reviewJob.status === 'running');
@@ -813,6 +839,9 @@ async function main() {
   // Simulate the shared processor's controller being aborted by desktop IPC.
   runs.get('retry-project').abort();
   runs.delete('retry-project');
+  load(definition('main/helpers/taskChanges.ts')).projectChanges.notify(
+    'retry-project',
+  );
   assert.equal((await service.jobs.wait(retry.id, 1000)).status, 'cancelled');
   await deletedTasksTakeTheirAutomationDataAlong();
   const listeners = automationEvents.listenerCount('event');
@@ -824,7 +853,7 @@ async function main() {
     ['media.gif', 'toolbox:gifProgress'],
   ]) {
     const gate = deferred();
-    const job = service.jobs.submit(operation, {}, () => gate.promise);
+    const job = await service.jobs.submit(operation, {}, () => gate.promise);
     media.push({ gate, job, channel });
   }
   await until(() => media.every(({ job }) => job.status === 'running'));
@@ -881,16 +910,20 @@ async function main() {
     ),
   );
   assert.equal(automationEvents.listenerCount('event'), listeners);
-  const errored = service.jobs.submit('media.trim', {}, async () => {
+  const errored = await service.jobs.submit('media.trim', {}, async () => {
     throw new Error('fixture processing failure');
   });
   assert.equal((await service.jobs.wait(errored.id, 1000)).status, 'failed');
   assert.equal(automationEvents.listenerCount('event'), listeners);
   const cancelGate = deferred();
-  const cancellable = service.jobs.submit('media.gif', {}, async (ctx) => {
-    ctx.setCancel(() => cancelGate.resolve({ cancelled: true }));
-    return cancelGate.promise;
-  });
+  const cancellable = await service.jobs.submit(
+    'media.gif',
+    {},
+    async (ctx) => {
+      ctx.setCancel(() => cancelGate.resolve({ cancelled: true }));
+      return cancelGate.promise;
+    },
+  );
   await until(() => cancellable.status === 'running');
   await service.jobs.cancel(cancellable.id);
   assert.equal(
